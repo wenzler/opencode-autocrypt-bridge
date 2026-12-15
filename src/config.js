@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
-import { normalizeFingerprint, parseInviteUrl, publicKeyToBase64, redactInviteUrl } from './headers.js'
+import { normalizeFingerprint, parseInviteUrl, publicKeyToBase64, redactInviteUrl, safeAddress } from './headers.js'
 import { normalizeHost, positiveInteger } from './values.js'
 
 export { normalizeHost, positiveInteger }
@@ -19,7 +19,10 @@ const integer = positiveInteger
 function boolean(value, fallback) {
   if (value === undefined || value === null || value === '') return fallback
   if (typeof value === 'boolean') return value
-  return /^(1|true|yes|on)$/i.test(String(value))
+  const text = String(value).trim().toLowerCase()
+  if (['1', 'true', 'yes', 'on'].includes(text)) return true
+  if (['0', 'false', 'no', 'off'].includes(text)) return false
+  throw new Error(`${PREFIX} invalid boolean value: ${JSON.stringify(String(value))}`)
 }
 
 /**
@@ -31,26 +34,72 @@ export function loadMailConfig(options = {}, env = process.env) {
   const address = String(get('address', 'AC_ADDRESS', '')).trim().toLowerCase()
   const displayName = String(get('displayName', 'AC_DISPLAY_NAME', address.split('@')[0] || 'opencode'))
   const verifyCertificate = boolean(get('verifyCertificate', 'AC_VERIFY_CERTIFICATE'), true)
+  const envAddress = String(env.AC_ADDRESS || '').trim().toLowerCase()
+
+  const imapHost = normalizeHost(get('imapHost', 'AC_IMAP_HOST', ''))
+  const imapPort = integer(get('imapPort', 'AC_IMAP_PORT'), 993)
+  const imapSecurity = String(get('imapSecurity', 'AC_IMAP_SECURITY', 'tls')).trim().toLowerCase()
+  const imapUser = String(get('imapUser', 'AC_IMAP_USER', address))
+  if (!['tls', 'starttls', 'plain'].includes(imapSecurity)) {
+    throw new Error(`${PREFIX} imapSecurity must be tls, starttls or plain`)
+  }
+  if (imapPort < 1 || imapPort > 65_535) throw new Error(`${PREFIX} imapPort must be 1-65535`)
+  // An environment password is a credential for the environment's mail
+  // destination. Do not let a different GUI/RPC destination inherit it.
+  const envImapHost = normalizeHost(env.AC_IMAP_HOST || '')
+  const envImapPort = integer(env.AC_IMAP_PORT, 993)
+  const envImapSecurity = String(env.AC_IMAP_SECURITY || 'tls').trim().toLowerCase()
+  const envImapUser = String(env.AC_IMAP_USER || envAddress || '')
+  const envImapPassword = String(env.AC_IMAP_PASSWORD || '')
+  const useEnvImapPassword = Boolean(
+    envImapPassword && envImapHost
+    && imapHost === envImapHost
+    && imapPort === envImapPort
+    && imapSecurity === envImapSecurity
+    && (!envImapUser || imapUser === envImapUser),
+  )
+
+  const smtpHost = normalizeHost(get('smtpHost', 'AC_SMTP_HOST', ''))
+  const smtpPort = integer(get('smtpPort', 'AC_SMTP_PORT'), 465)
+  const smtpSecurity = String(get('smtpSecurity', 'AC_SMTP_SECURITY', 'tls')).trim().toLowerCase()
+  const smtpUser = String(get('smtpUser', 'AC_SMTP_USER', address))
+  if (!['tls', 'starttls', 'plain'].includes(smtpSecurity)) {
+    throw new Error(`${PREFIX} smtpSecurity must be tls, starttls or plain`)
+  }
+  if (smtpPort < 1 || smtpPort > 65_535) throw new Error(`${PREFIX} smtpPort must be 1-65535`)
+  const envSmtpHost = normalizeHost(env.AC_SMTP_HOST || '')
+  const envSmtpPort = integer(env.AC_SMTP_PORT, 465)
+  const envSmtpSecurity = String(env.AC_SMTP_SECURITY || 'tls').trim().toLowerCase()
+  const envSmtpUser = String(env.AC_SMTP_USER || envAddress || '')
+  const envSmtpPassword = String(env.AC_SMTP_PASSWORD || '')
+  const useEnvSmtpPassword = Boolean(
+    envSmtpPassword && envSmtpHost
+    && smtpHost === envSmtpHost
+    && smtpPort === envSmtpPort
+    && smtpSecurity === envSmtpSecurity
+    && (!envSmtpUser || smtpUser === envSmtpUser),
+  )
+
   return {
     address,
     displayName,
     imap: {
-      host: normalizeHost(get('imapHost', 'AC_IMAP_HOST', '')),
-      port: integer(get('imapPort', 'AC_IMAP_PORT'), 993),
-      security: String(get('imapSecurity', 'AC_IMAP_SECURITY', 'tls')).toLowerCase(),
-      user: String(get('imapUser', 'AC_IMAP_USER', address)),
-      password: String(get('imapPassword', 'AC_IMAP_PASSWORD', '')),
+      host: imapHost,
+      port: imapPort,
+      security: imapSecurity,
+      user: imapUser,
+      password: String(pick(options.imapPassword, useEnvImapPassword ? envImapPassword : '', '')),
       mailbox: String(get('imapMailbox', 'AC_IMAP_MAILBOX', 'INBOX')),
       pollIntervalMs: integer(get('pollIntervalMs', 'AC_POLL_INTERVAL_MS'), 30_000),
       verifyCertificate,
       deleteAfterRead: boolean(get('deleteAfterRead', 'AC_DELETE_AFTER_READ'), false),
     },
     smtp: {
-      host: normalizeHost(get('smtpHost', 'AC_SMTP_HOST', '')),
-      port: integer(get('smtpPort', 'AC_SMTP_PORT'), 465),
-      security: String(get('smtpSecurity', 'AC_SMTP_SECURITY', 'tls')).toLowerCase(),
-      user: String(get('smtpUser', 'AC_SMTP_USER', address)),
-      password: String(get('smtpPassword', 'AC_SMTP_PASSWORD', '')),
+      host: smtpHost,
+      port: smtpPort,
+      security: smtpSecurity,
+      user: smtpUser,
+      password: String(pick(options.smtpPassword, useEnvSmtpPassword ? envSmtpPassword : '', '')),
       verifyCertificate,
     },
     maxMessageBytes: integer(get('maxMessageBytes', 'AC_MAX_MESSAGE_BYTES'), 20 * 1024 * 1024),
@@ -81,9 +130,15 @@ export function loadConfig(options = {}, env = process.env) {
 
   // The pinned gate is mandatory. Invite-based modes may supply the pinned
   // values; explicit pinned settings still win and must agree.
-  const pinnedContact = String(get('pinnedContact', 'AC_PINNED_CONTACT', invite?.address || '')).trim().toLowerCase()
-  if (!pinnedContact) {
+  const pinnedContactRaw = String(get('pinnedContact', 'AC_PINNED_CONTACT', invite?.address || '')).trim().toLowerCase()
+  if (!pinnedContactRaw) {
     throw new Error(`${PREFIX} pinnedContact is required; it is the only address allowed to drive OpenCode`)
+  }
+  let pinnedContact
+  try {
+    pinnedContact = safeAddress(pinnedContactRaw)
+  } catch {
+    throw new Error(`${PREFIX} pinnedContact must be a single email address`)
   }
   const explicitFingerprint = String(pick(
     options.pinnedFingerprint,
@@ -184,6 +239,11 @@ export function loadConfig(options = {}, env = process.env) {
   if (!cfg.smtp.password) missing.push('smtpPassword')
   if (missing.length) {
     throw new Error(`${PREFIX} missing configuration: ${missing.join(', ')}`)
+  }
+  try {
+    safeAddress(cfg.address)
+  } catch {
+    throw new Error(`${PREFIX} address must be a single email address`)
   }
   if (!['tls', 'starttls', 'plain'].includes(cfg.imap.security)) {
     throw new Error(`${PREFIX} imapSecurity must be tls, starttls or plain`)

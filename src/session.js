@@ -6,7 +6,7 @@ const SUBJECT_MARKER = /\[session:([^\]]+)\]/i
 /** Add or replace the routing marker in an outbound subject. */
 export function withSessionSubject(subject, sessionID) {
   const base = String(subject || '')
-    .replace(SUBJECT_MARKER, '')
+    .replace(new RegExp(SUBJECT_MARKER.source, 'gi'), '')
     .replace(/\s+/g, ' ')
     .trim()
   if (!sessionID) return base

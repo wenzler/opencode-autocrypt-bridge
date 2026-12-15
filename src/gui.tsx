@@ -1,6 +1,7 @@
 import { createSignal, onCleanup, onMount } from "solid-js"
 import { Command, Plugin, SettingsPage, Slot } from "@opencode/plugin/gui"
 import { normalizeHost, positiveInteger } from "./values.js"
+import { parseInviteUrl } from "./headers.js"
 import { QuestionBridge } from "./question-ipc"
 import { BridgeRpc } from "./rpc.js"
 import { mailTestCurrent as mailTestCurrentFor, mailTestKey as mailTestKeyFor, secureJoinProgress, setupMarkdown, setupReadiness } from "./setup.js"
@@ -264,7 +265,8 @@ export default Plugin.define({
         setBusy(true)
         setMessage("")
         try {
-          const parsed = await rpc().parseInvite({ invite: value("inviteUrl") })
+          const parsed = parseInviteUrl(value("inviteUrl"))
+          if (!parsed) throw new Error("Empty invite URL")
           if (!parsed.fingerprint) throw new Error("Invite contains no OpenPGP fingerprint")
           setField("pinnedFingerprint", parsed.fingerprint)
           if (parsed.address) setField("pinnedContact", parsed.address)
@@ -628,7 +630,7 @@ export default Plugin.define({
             </ui.SettingsRow>
           </ui.SettingsSection>
 
-          <ui.SettingsSection title="Status" footer={message() ? <ui.Markdown text={message()} /> : undefined}>
+          <ui.SettingsSection title="Status" footer={message() ? <ui.Code content={message()} language="text" /> : undefined}>
             <ui.SettingsRow
               title="Current state"
               description={

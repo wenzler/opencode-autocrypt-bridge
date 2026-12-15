@@ -52,6 +52,7 @@ function harness(fingerprint, overrides = {}, options = {}) {
     smtpPassword: 'test',
     pinnedContact: 'contact@example.net',
     pinnedFingerprint: fingerprint,
+    remoteMode: 'autocrypt',
     attachmentDir: '/tmp/opencode-autocrypt-bridge-phase-a',
     ...overrides,
   }, {})
@@ -355,6 +356,10 @@ test('watch subscriptions email completion notices and !peek reads session conte
     messageId: '<watch@example.net>',
     text: '!watch',
   }))
+  h.ctx.session.context = async () => [
+    { id: 'user-message', type: 'user', content: [] },
+    { id: 'assistant-2', type: 'assistant', content: [{ type: 'text', text: 'The report is ready' }] },
+  ]
   await bridge.processEvent({
     type: 'session.execution.succeeded',
     data: { sessionID: 'session-1' },
@@ -382,6 +387,10 @@ test('a completion event during a run is not mailed early or twice', async () =>
     messageId: '<watch-setup@example.net>',
     text: '!watch',
   }))
+  h.ctx.session.context = async () => [
+    { id: 'user-message', type: 'user', content: [] },
+    { id: 'assistant-2', type: 'assistant', content: [{ type: 'text', text: 'The deferred report is ready' }] },
+  ]
 
   let signalWait
   const waitCalled = new Promise((resolve) => { signalWait = resolve })
@@ -415,7 +424,7 @@ test('a completion event during a run is not mailed early or twice', async () =>
 
 test('binding to None disables email prompts until a session is selected again', async () => {
   const contact = await keyPair('contact@example.net')
-  const h = harness(await keyFingerprint(contact.publicB64))
+  const h = harness(await keyFingerprint(contact.publicB64), { pinnedContactKey: contact.publicB64 })
   const bridge = await createBridge(h.ctx, h.cfg, { sender: h.sender, log: () => {} })
 
   const disabled = await bridge.bindSession('none')
@@ -448,6 +457,35 @@ test('binding to None disables email prompts until a session is selected again',
     text: 'ignored again',
   }))
   assert.equal(h.prompts.length, 1)
+})
+
+test('disabled bridge blocks event mail and !use with a prompt re-enables it', async () => {
+  const contact = await keyPair('contact@example.net')
+  const h = harness(await keyFingerprint(contact.publicB64), { pinnedContactKey: contact.publicB64 })
+  const bridge = await createBridge(h.ctx, h.cfg, { sender: h.sender, log: () => {} })
+  await bridge.bindSession('none')
+
+  const before = h.sent.length
+  await bridge.processEvent({
+    type: 'permission.asked',
+    data: { id: 'perm-disabled', sessionID: 'session-1', action: 'read', resources: ['/work/alpha/README.md'] },
+  })
+  await bridge.processEvent({
+    type: 'form.created',
+    data: { form: { id: 'form-disabled', sessionID: 'session-1', metadata: { kind: 'question' }, fields: [] } },
+  })
+  assert.equal(h.sent.length, before, 'disabled bridge sends no event mail')
+
+  await bridge.process(contactMail(contact, { messageId: '<watch-disabled@example.net>', text: '!watch' }))
+  assert.ok(!h.sent.some((entry) => entry.raw.includes('Watching session')))
+
+  await bridge.process(contactMail(contact, {
+    messageId: '<use-inline@example.net>',
+    text: '!use session-1 run after enable',
+  }))
+  assert.equal(h.prompts.length, 1)
+  assert.match(h.prompts[0].text, /run after enable/)
+  assert.equal((await bridge.getStatus()).emailDisabled, false)
 })
 
 test('the encrypted welcome mail is sent once after establishment', async () => {

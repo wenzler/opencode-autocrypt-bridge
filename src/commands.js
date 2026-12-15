@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { realpathSync } from 'node:fs'
 import path from 'node:path'
 
 /**
@@ -119,7 +120,7 @@ function enabled(remote, gate) {
 /** Short, phone-friendly code for a permission request. */
 export function decisionCode(requestID) {
   const digest = createHash('sha256').update(String(requestID || '')).digest('hex')
-  return `D-${digest.slice(0, 6).toUpperCase()}`
+  return `D-${digest.slice(0, 12).toUpperCase()}`
 }
 
 function isLocalPath(resource) {
@@ -130,9 +131,28 @@ function isLocalPath(resource) {
   return true
 }
 
+/** Resolve existing symlinks, including the nearest existing parent of a new file. */
+function realPathForCheck(targetPath) {
+  const suffix = []
+  let current = targetPath
+  for (;;) {
+    try {
+      const real = realpathSync(current)
+      return suffix.length ? path.join(real, ...suffix.reverse()) : real
+    } catch {
+      const parent = path.dirname(current)
+      if (parent === current) return targetPath
+      suffix.push(path.basename(current))
+      current = parent
+    }
+  }
+}
+
 function insideDirectory(resource, rootDirectory) {
-  const root = path.resolve(String(rootDirectory || process.cwd()))
-  const target = path.resolve(root, String(resource))
+  const rootPath = path.resolve(String(rootDirectory || process.cwd()))
+  const targetPath = path.resolve(rootPath, String(resource))
+  const root = realPathForCheck(rootPath)
+  const target = realPathForCheck(targetPath)
   return target === root || target.startsWith(`${root}${path.sep}`)
 }
 
@@ -148,12 +168,18 @@ export function classifyPermission(action, resources = [], rootDirectory = '') {
     'shell', 'bash', 'execute', 'external_directory', 'install', 'task', 'subagent', 'delegate',
   ])
   const mediumActions = new Set(['write', 'edit', 'patch', 'apply_patch', 'multiedit'])
+  const lowActions = new Set(['read', 'glob', 'grep', 'list', 'ls', 'search', 'view', 'stat'])
   const reasons = []
   let level = mediumActions.has(normalizedAction) ? 'medium' : 'low'
 
   if (highActions.has(normalizedAction)) {
     level = 'high'
     reasons.push(`action ${normalizedAction || 'unknown'}`)
+  } else if (!mediumActions.has(normalizedAction) && !lowActions.has(normalizedAction)) {
+    // Unknown tool/action names are fail-closed: email may still approve them
+    // only when high-risk decisions are explicitly enabled.
+    level = 'high'
+    reasons.push(`unrecognized action ${normalizedAction || 'unknown'}`)
   }
   for (const resource of resources || []) {
     if (!isLocalPath(resource)) {
@@ -279,12 +305,20 @@ export function parseQuestionAnswers(fields = [], text = '') {
     .trim()
     .slice(0, 4_000)
   if (!raw) return { error: 'No answer supplied. Use !answer <code> <choice>.' }
+  if ((Array.isArray(fields) ? fields : []).length > 50) {
+    return { error: 'Too many questions in this form; answer at the desktop.' }
+  }
   const groups = raw.split(/[;|]/).map((part) => part.trim()).filter(Boolean)
   const answer = {}
   for (const [index, field] of (Array.isArray(fields) ? fields : []).entries()) {
     const key = String(field?.key || `q${index}`)
-    const group = groups[Math.min(index, groups.length - 1)] || ''
-    if (!group) continue
+    if (key.length > 256 || ['__proto__', 'prototype', 'constructor'].includes(key)) {
+      return { error: `Invalid question key for question ${index + 1}.` }
+    }
+    const group = groups[index] || ''
+    if (!group) {
+      return { error: `Missing answer for question ${index + 1}.` }
+    }
     const type = String(field?.type || 'string')
     const options = Array.isArray(field?.options) ? field.options : []
 

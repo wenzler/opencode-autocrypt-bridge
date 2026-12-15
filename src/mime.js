@@ -43,7 +43,11 @@ export function safeFilename(name) {
     .pop()
     .replace(/[\x00-\x1f\x7f"]/g, '')
     .trim()
-  return (base || 'attachment').slice(0, 180)
+  const chars = Array.from(base || 'attachment')
+  // Filesystems limit path components by bytes, not UTF-16 code units. Leave
+  // room for the message hash prefix and collision suffix.
+  while (chars.length && Buffer.byteLength(chars.join(''), 'utf8') > 200) chars.pop()
+  return chars.join('') || 'attachment'
 }
 
 export function contentTypeOf(filename, declared) {
@@ -212,7 +216,11 @@ export function parseRawHeaders(raw) {
   const text = Buffer.isBuffer(raw) ? raw.toString('latin1') : String(raw)
   const separator = text.indexOf('\r\n\r\n')
   const lfSeparator = text.indexOf('\n\n')
-  const end = separator >= 0 ? separator : (lfSeparator >= 0 ? lfSeparator : text.length)
+  // Use the earliest blank line. A later CRLFCRLF inside the body must never
+  // pull body lines into the header map.
+  const end = separator < 0
+    ? (lfSeparator >= 0 ? lfSeparator : text.length)
+    : (lfSeparator >= 0 ? Math.min(separator, lfSeparator) : separator)
   const headerText = text.slice(0, end)
   const headers = new Map()
   let current
@@ -234,7 +242,11 @@ export function headerValues(raw, name) {
   const text = Buffer.isBuffer(raw) ? raw.toString('latin1') : String(raw)
   const separator = text.indexOf('\r\n\r\n')
   const lfSeparator = text.indexOf('\n\n')
-  const end = separator >= 0 ? separator : (lfSeparator >= 0 ? lfSeparator : text.length)
+  // Use the earliest blank line. A later CRLFCRLF inside the body must never
+  // pull body lines into the header map.
+  const end = separator < 0
+    ? (lfSeparator >= 0 ? lfSeparator : text.length)
+    : (lfSeparator >= 0 ? Math.min(separator, lfSeparator) : separator)
   const wanted = String(name).toLowerCase()
   const values = []
   let current = ''
@@ -297,11 +309,13 @@ export function parseDispositionNotification(raw) {
     // RFC 8098 puts the disposition mode after the first semicolon; Delta Chat
     // may send the bare `displayed` form. Anything with extra modifiers is not
     // accepted as an unambiguous read receipt.
-    const explicitAction = String(fields.get('action') || '')
-    const dispositionAction = disposition.includes(';')
+    const explicitAction = String(fields.get('action') || '').trim().toLowerCase()
+    const dispositionAction = (disposition.includes(';')
       ? disposition.slice(disposition.indexOf(';') + 1)
-      : disposition
-    const action = (explicitAction || dispositionAction).trim().toLowerCase()
+      : disposition).trim().toLowerCase()
+    // RFC 8098's Disposition field is authoritative. A conflicting non-standard
+    // Action header must never upgrade a failed/denied report to displayed.
+    const action = explicitAction && explicitAction !== dispositionAction ? '' : dispositionAction
     result = {
       disposition,
       action,
@@ -313,11 +327,17 @@ export function parseDispositionNotification(raw) {
 
 export function extractArmored(raw) {
   const text = Buffer.isBuffer(raw) ? raw.toString('utf8') : String(raw)
-  const match = /-----BEGIN PGP MESSAGE-----[\s\S]*?-----END PGP MESSAGE-----/.exec(text)
-  return match ? match[0] : undefined
+  const beginMarker = '-----BEGIN PGP MESSAGE-----'
+  const endMarker = '-----END PGP MESSAGE-----'
+  const begin = text.indexOf(beginMarker)
+  if (begin < 0) return undefined
+  const end = text.indexOf(endMarker, begin + beginMarker.length)
+  if (end < 0) return undefined
+  return text.slice(begin, end + endMarker.length)
 }
 
 export function isEncrypted(headers) {
-  const contentType = String(headers.get('content-type') || '').toLowerCase()
-  return contentType.includes('multipart/encrypted') && contentType.includes('pgp-encrypted')
+  const contentType = String(headers.get('content-type') || '').trim().toLowerCase()
+  if (!/^multipart\/encrypted(?:\s*;|$)/.test(contentType)) return false
+  return /(?:^|;)\s*protocol\s*=\s*"?application\/pgp-encrypted"?(?:\s*;|$)/.test(contentType)
 }

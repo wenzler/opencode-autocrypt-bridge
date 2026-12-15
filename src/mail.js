@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { mkdir, open } from 'node:fs/promises'
+import { mkdir, open, unlink } from 'node:fs/promises'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { isIP } from 'node:net'
@@ -14,6 +14,9 @@ export const ALLOWED_ATTACHMENT_TYPES = new Set([
   'image/jpeg', 'image/png', 'image/gif', 'image/webp',
   'text/html', 'text/plain', 'text/markdown', 'application/pdf',
 ])
+
+/** Bound the number of files one authenticated message can create on disk. */
+export const MAX_INBOUND_ATTACHMENTS = 20
 
 export function sleep(ms, signal) {
   return new Promise((resolve) => {
@@ -249,26 +252,31 @@ export function smtpOptions(cfg) {
 }
 
 /** Check IMAP login/mailbox access and SMTP auth without sending any mail. */
-export async function testMailAccount(cfg) {
+export async function testMailAccount(cfg, options = {}) {
   const result = { imap: false, smtp: false, errors: [] }
-  const imap = new ImapFlow(imapOptions(cfg, cfg.imap.password))
-  try {
-    await imap.connect()
-    await imap.mailboxOpen(cfg.imap.mailbox || 'INBOX')
-    result.imap = true
-  } catch (error) {
-    result.errors.push(`IMAP: ${error.message || error}`)
-  } finally {
-    try { imap.close() } catch {}
+  if (!options.skipImap) {
+    const imap = new ImapFlow(imapOptions(cfg, cfg.imap.password))
+    try {
+      await imap.connect()
+      await imap.mailboxOpen(cfg.imap.mailbox || 'INBOX')
+      result.imap = true
+    } catch {
+      // Do not return banners, host details or other server diagnostics to RPC.
+      result.errors.push('IMAP: connection or authentication failed')
+    } finally {
+      try { imap.close() } catch {}
+    }
   }
-  const transport = nodemailer.createTransport(smtpOptions(cfg))
-  try {
-    await transport.verify()
-    result.smtp = true
-  } catch (error) {
-    result.errors.push(`SMTP: ${error.message || error}`)
-  } finally {
-    transport.close()
+  if (!options.skipSmtp) {
+    const transport = nodemailer.createTransport(smtpOptions(cfg))
+    try {
+      await transport.verify()
+      result.smtp = true
+    } catch {
+      result.errors.push('SMTP: connection or authentication failed')
+    } finally {
+      transport.close()
+    }
   }
   return result
 }
@@ -290,12 +298,13 @@ export function createSender(cfg) {
   }
 }
 
-async function saveAttachments(cfg, parsed, messageId, log) {
-  const saved = []
-  if (!parsed.attachments?.length) return saved
-  await mkdir(cfg.attachmentDir, { recursive: true })
-  const hash = createHash('sha256').update(messageId || String(Date.now())).digest('hex').slice(0, 12)
-  for (const attachment of parsed.attachments) {
+function planInboundAttachments(cfg, attachments, log) {
+  const planned = []
+  for (const attachment of attachments || []) {
+    if (planned.length >= MAX_INBOUND_ATTACHMENTS) {
+      log(`Skipping remaining attachments after ${MAX_INBOUND_ATTACHMENTS} files`)
+      break
+    }
     const filename = safeFilename(attachment.filename || attachment.contentId || 'attachment')
     const contentType = String(attachment.contentType || '').split(';')[0].toLowerCase()
     const size = attachment.content?.byteLength || 0
@@ -307,10 +316,22 @@ async function saveAttachments(cfg, parsed, messageId, log) {
       log(`Skipping oversized attachment ${filename} (${size} bytes)`)
       continue
     }
-    const base = `${hash}-${filename}`
-    let target
+    planned.push({ filename, contentType, content: attachment.content })
+  }
+  return planned
+}
+
+/** Persist already-validated attachment content with exclusive-create files. */
+export async function saveInboundAttachments(cfg, planned, messageId, log) {
+  const saved = []
+  if (!planned?.length) return saved
+  await mkdir(cfg.attachmentDir, { recursive: true, mode: 0o700 })
+  const hash = createHash('sha256').update(messageId || String(Date.now())).digest('hex').slice(0, 12)
+  for (const attachment of planned) {
+    const base = `${hash}-${attachment.filename}`
+    let target = ''
     let handle
-    for (let attempt = 0; ; attempt += 1) {
+    for (let attempt = 0; attempt < 100; attempt += 1) {
       const candidate = path.join(cfg.attachmentDir, attempt ? `${base}-${attempt + 1}` : base)
       try {
         // O_EXCL refuses existing files and symlinks, so an attacker cannot
@@ -319,20 +340,31 @@ async function saveAttachments(cfg, parsed, messageId, log) {
         target = candidate
         break
       } catch (error) {
-        if (error.code !== 'EEXIST') throw error
+        if (error.code !== 'EEXIST') {
+          log(`Skipping attachment ${attachment.filename}: ${error.message}`)
+          break
+        }
       }
+    }
+    if (!handle) {
+      if (!target) log(`Skipping attachment ${attachment.filename}: no free filename`)
+      continue
     }
     try {
       await handle.writeFile(attachment.content)
-    } finally {
-      await handle.close()
+    } catch (error) {
+      log(`Skipping attachment ${attachment.filename}: ${error.message}`)
+      await handle.close().catch(() => {})
+      await unlink(target).catch(() => {})
+      continue
     }
+    await handle.close().catch(() => {})
     saved.push({
-      filename,
-      contentType,
+      filename: attachment.filename,
+      contentType: attachment.contentType,
       path: target,
       uri: pathToFileURL(target).href,
-      description: `Email attachment ${filename} (${contentType})`,
+      description: `Email attachment ${attachment.filename} (${attachment.contentType})`,
     })
   }
   return saved
@@ -349,16 +381,18 @@ async function fingerprintMatches(keydata, fingerprint) {
 
 /** Find a usable verification key for an encrypted pinned-contact message. */
 async function resolvePinnedVerificationKey(outerAutocrypt, pinned, knownKeyB64) {
-  for (const candidate of [outerAutocrypt?.keydata, knownKeyB64]) {
+  // Prefer the key already pinned/learned. An unauthenticated outer Autocrypt
+  // header must not override the known key with a same-fingerprint variant.
+  for (const candidate of [knownKeyB64, outerAutocrypt?.keydata]) {
     if (await fingerprintMatches(candidate, pinned.fingerprint)) return candidate
   }
   throw new Error('cannot verify encrypted message: no key with the pinned fingerprint is available')
 }
 
-/** Read SecureJoin v3 headers from either the outer or protected inner entity. */
-export function secureJoinFrom(outerHeaders, innerHeaders) {
+/** Read SecureJoin v3 headers; encrypted transitions must use inner headers only. */
+export function secureJoinFrom(outerHeaders, innerHeaders, allowOuterFallback = true) {
   const value = (name) => {
-    for (const headers of [innerHeaders, outerHeaders]) {
+    for (const headers of (allowOuterFallback ? [innerHeaders, outerHeaders] : [innerHeaders])) {
       const found = headers instanceof Map ? headers.get(name) : headers?.[name]
       if (found) return String(found).trim()
     }
@@ -374,7 +408,7 @@ export function secureJoinFrom(outerHeaders, innerHeaders) {
 }
 
 /** Receive a raw RFC 822 message and return normalized text, attachments and peer key. */
-export async function parseIncoming(raw, cfg, identity, log, pinned = cfg.pinned || {}, knownKeyB64 = '') {
+export async function parseIncoming(raw, cfg, identity, log, pinned = cfg.pinned || {}, knownKeyB64 = '', options = {}) {
   const rawHeaders = parseRawHeaders(raw)
   const encrypted = isEncrypted(rawHeaders)
   const sender = fromAddress(raw)
@@ -405,12 +439,13 @@ export async function parseIncoming(raw, cfg, identity, log, pinned = cfg.pinned
   // in the outer headers and name the sender or this bridge. Accept all forms
   // from the pinned contact, and always address the MDN back to that contact.
   const innerHeaders = parseRawHeaders(entity)
-  const receiptAddresses = [
-    ...headerValues(raw, 'chat-disposition-notification-to'),
-    ...headerValues(raw, 'disposition-notification-to'),
-    ...headerValues(entity, 'chat-disposition-notification-to'),
-    ...headerValues(entity, 'disposition-notification-to'),
-  ].flatMap((value) => String(value).split(',').map((entry) => {
+  // For encrypted mail only the signed inner entity may request a receipt;
+  // outer headers are modifiable by anyone who can replay the ciphertext.
+  const receiptSources = encrypted ? [entity] : [raw, entity]
+  const receiptAddresses = receiptSources.flatMap((source) => [
+    ...headerValues(source, 'chat-disposition-notification-to'),
+    ...headerValues(source, 'disposition-notification-to'),
+  ]).flatMap((value) => String(value).split(',').map((entry) => {
     const match = /<([^<>\s@]+@[^<>\s>]+)>|([^\s<>,;@]+@[^\s<>,;]+)/.exec(entry)
     return String(match?.[1] || match?.[2] || '').trim().toLowerCase()
   })).filter(Boolean)
@@ -424,7 +459,14 @@ export async function parseIncoming(raw, cfg, identity, log, pinned = cfg.pinned
     innerHeaders.get('autocrypt'),
     parsed.from?.value?.[0]?.address?.toLowerCase() || sender,
   )
-  const autocrypt = outerAutocrypt || innerAutocrypt
+  // An outer Autocrypt header is not authenticated. For encrypted mail the
+  // signed inner header wins when present, and conflicting keys are rejected.
+  if (encrypted && innerAutocrypt && outerAutocrypt && innerAutocrypt.keydata !== outerAutocrypt.keydata) {
+    throw new Error('conflicting outer and inner Autocrypt keys')
+  }
+  const autocrypt = encrypted
+    ? (innerAutocrypt || outerAutocrypt)
+    : (outerAutocrypt || innerAutocrypt)
   // Delta Chat MDNs have no From header in their inner entity; keep the
   // authenticated outer sender so receipts can be matched to the contact.
   const from = parsed.from?.value?.[0]?.address?.toLowerCase() || sender
@@ -448,6 +490,9 @@ export async function parseIncoming(raw, cfg, identity, log, pinned = cfg.pinned
     if (pinned.keyB64 && autocryptKey && autocryptKey !== pinned.keyB64) {
       throw new Error('Autocrypt key does not match the configured pinned contact key')
     }
+    if (knownKeyB64 && autocryptKey && autocryptKey !== knownKeyB64) {
+      throw new Error('Autocrypt key changed from the already learned pinned contact key')
+    }
     if (encrypted && !signatureVerified) {
       throw new Error('encrypted message is not signed by the pinned contact key')
     }
@@ -463,13 +508,20 @@ export async function parseIncoming(raw, cfg, identity, log, pinned = cfg.pinned
     }
   }
 
-  const messageId = cleanInboundId(parsed.messageId || rawHeaders.get('message-id'))
-    || `<${createHash('sha256').update(raw).digest('hex')}@local>`
+  // For encrypted mail, outer Message-ID/thread headers are unauthenticated.
+  // Use the protected inner values, or a deterministic hash of the signed
+  // entity, so changing outer headers cannot bypass replay dedupe/routing.
+  const messageId = cleanInboundId(encrypted ? parsed.messageId : (parsed.messageId || rawHeaders.get('message-id')))
+    || `<${createHash('sha256').update(encrypted ? entity : raw).digest('hex')}@local>`
   const references = (Array.isArray(parsed.references) ? parsed.references : String(parsed.references || '').split(/\s+/))
     .map(cleanInboundId)
     .filter(Boolean)
-  const attachments = await saveAttachments(cfg, parsed, messageId, log)
-  const secureJoin = secureJoinFrom(rawHeaders, innerHeaders)
+    .slice(0, 20)
+  const plannedAttachments = planInboundAttachments(cfg, parsed.attachments, log)
+  const attachments = options.persistAttachments === false
+    ? plannedAttachments
+    : await saveInboundAttachments(cfg, plannedAttachments, messageId, log)
+  const secureJoin = secureJoinFrom(rawHeaders, innerHeaders, !encrypted)
   const gossip = [
     ...headerValues(raw, 'autocrypt-gossip'),
     ...headerValues(entity, 'autocrypt-gossip'),
@@ -478,9 +530,9 @@ export async function parseIncoming(raw, cfg, identity, log, pinned = cfg.pinned
     from,
     fromName: safeDisplayName(parsed.from?.value?.[0]?.name),
     messageId,
-    inReplyTo: cleanInboundId(parsed.inReplyTo || rawHeaders.get('in-reply-to')),
+    inReplyTo: cleanInboundId(encrypted ? parsed.inReplyTo : (parsed.inReplyTo || rawHeaders.get('in-reply-to'))),
     references,
-    subject: parsed.subject || '',
+    subject: safeHeaderValue(parsed.subject || '', 1000),
     text: parsed.text || '',
     html: typeof parsed.html === 'string' ? parsed.html : '',
     attachments,

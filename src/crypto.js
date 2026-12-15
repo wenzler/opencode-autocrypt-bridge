@@ -3,6 +3,14 @@ import { readFileSync } from 'node:fs'
 import * as openpgp from 'openpgp'
 import { armorToBase64, normalizeBase64 } from './headers.js'
 
+// OpenPGP.js defaults maxDecompressedMessageSize to Infinity. Cap compressed
+// packets so a small unauthenticated ciphertext cannot expand into an OOM.
+const MAX_DECOMPRESSED_MESSAGE_BYTES = 32 * 1024 * 1024
+openpgp.config.maxDecompressedMessageSize = Math.min(
+  Number(openpgp.config.maxDecompressedMessageSize) || Infinity,
+  MAX_DECOMPRESSED_MESSAGE_BYTES,
+)
+
 // armorToBase64 is exported from headers.js so config loading can stay pure.
 
 export async function loadIdentity(ctx, cfg) {
@@ -141,8 +149,10 @@ export async function decryptMessageWithPasswordDetailed(armored, sharedSecret, 
     ...(verificationKeys ? { verificationKeys } : {}),
     format: 'binary',
   })
-  const signatureVerified = Boolean(result.signatures?.length)
-  if (verificationKeyB64 && signatureVerified) {
+  // Verification is only meaningful when a verification key was supplied.
+  // Without one, a mere signature packet must not be reported as verified.
+  const signatureVerified = Boolean(verificationKeyB64 && result.signatures?.length)
+  if (signatureVerified) {
     await Promise.all(result.signatures.map((signature) => signature.verified))
   }
   return { data: Buffer.from(result.data), signatureVerified }

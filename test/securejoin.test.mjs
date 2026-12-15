@@ -46,6 +46,7 @@ function harness(contact, options = {}) {
     remoteMode: options.remoteMode || 'securejoin',
     inviteUrl: options.inviteUrl || '',
     secureJoinAuth: options.secureJoinAuth || '',
+    pinnedContactKey: options.pinnedContactKey || '',
   }, {})
   const values = new Map()
   const prompted = []
@@ -327,6 +328,30 @@ test('cancelling SecureJoin ignores late replies until it is restarted', async (
   assert.equal(h.sent.length, 2)
 })
 
+test('an outer Secure-Join header cannot confirm an encrypted signed message', async () => {
+  const contact = await keyPair('contact@example.net')
+  const h = await makeBridge(contact, { secureJoinAuth: AUTH })
+  const secret = secretFor(contact.fingerprint)
+  await h.bridge.startSecureJoin()
+  await h.bridge.process(await buildSymmetricHandshake(h.cfg, contact, AUTH, secret, [
+    'Secure-Join: vc-pubkey',
+    `Secure-Join-Auth: ${AUTH}`,
+    `Autocrypt: ${autocryptHeader('contact@example.net', contact.publicB64, true)}`,
+  ]))
+  assert.equal((await h.bridge.getStatus()).secureJoin.status, 'auth-sent')
+
+  const raw = await buildAsymmetricHandshake(h.cfg, contact, h.bot, '', [])
+  const tampered = Buffer.from(raw.toString('utf8').replace(
+    '\r\n\r\n',
+    '\r\nSecure-Join: vc-contact-confirm\r\n\r\n',
+  ))
+  await h.bridge.process(tampered)
+  const status = await h.bridge.getStatus()
+  assert.equal(status.secureJoin.status, 'auth-sent')
+  assert.equal(status.verified, false)
+  assert.equal(h.prompted.length, 0)
+})
+
 test('Autocrypt mode keeps the legacy request and does not expose SecureJoin', async () => {
   const contact = await keyPair('contact@example.net')
   const h = await makeBridge(contact, { remoteMode: 'autocrypt' })
@@ -339,7 +364,7 @@ test('Autocrypt mode keeps the legacy request and does not expose SecureJoin', a
 
 test('binding a session announces a new thread with the switched subject', async () => {
   const contact = await keyPair('contact@example.net')
-  const h = await makeBridge(contact)
+  const h = await makeBridge(contact, { pinnedContactKey: contact.publicB64 })
   await h.bridge.bindSession('session-1')
   assert.equal(h.sent.length, 1)
   const headers = parseRawHeaders(Buffer.from(h.sent[0].raw))

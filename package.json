@@ -5,7 +5,7 @@
   "description": "OpenCode V2 IMAP/SMTP bridge with Autocrypt, session routing, encrypted remote controls and Desktop settings",
   "license": "MIT",
   "engines": {
-    "node": ">=18"
+    "node": ">=20"
   },
   "exports": {
     ".": "./dist/index.cjs",
@@ -26,16 +26,16 @@
     "LICENSE"
   ],
   "dependencies": {
-    "@opencode/plugin": "2.4.2",
-    "imapflow": "1.0.195",
-    "mailparser": "3.7.4",
-    "nodemailer": "7.0.6",
+    "@opencode/plugin": "2.5.1",
+    "imapflow": "1.7.8",
+    "mailparser": "3.15.5",
+    "nodemailer": "10.6.7",
     "openpgp": "6.3.3"
   },
   "devDependencies": {
     "esbuild": "0.25.12",
-    "solid-js": "1.9.9",
-    "vite": "6.3.6",
+    "solid-js": "1.9.21",
+    "vite": "6.4.6",
     "vite-plugin-solid": "2.11.8"
   }
 }

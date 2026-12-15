@@ -8,6 +8,13 @@ function safeFingerprint(value) {
   }
 }
 
+function escapeMarkdown(value, maxLength = 2000) {
+  return String(value ?? '')
+    .replace(/[\r\n\x00-\x1f\x7f]+/g, ' ')
+    .replace(/([\\`*_{}\[\]()#!|>~<])/g, '\\$1')
+    .slice(0, maxLength)
+}
+
 const MAIL_TEST_FIELDS = [
   'address', 'imapHost', 'imapPort', 'imapSecurity', 'imapUser', 'imapPassword', 'imapMailbox',
   'smtpHost', 'smtpPort', 'smtpSecurity', 'smtpUser', 'smtpPassword',
@@ -86,7 +93,7 @@ export function setupReadiness(settings = {}, status = {}, extra = {}) {
       label: 'Pinned contact and fingerprint',
       done: Boolean(pinnedContact && fingerprint),
       hint: pinnedContact && fingerprint
-        ? `${pinnedContact} · ${fingerprint}`
+        ? `${escapeMarkdown(pinnedContact)} · ${escapeMarkdown(fingerprint)}`
         : (mode === 'securejoin'
           ? 'Paste the invite URL and click "Fill SecureJoin fields", or enter both manually'
           : 'Enter the pinned address and OpenPGP fingerprint manually'),
@@ -156,12 +163,12 @@ export function secureJoinProgress(status = {}) {
   }
   const pending = ['request-sent', 'pubkey-received', 'auth-sent'].includes(step)
   const lines = [
-    `- [${reached.request ? 'x' : ' '}] Sent \`vc-request-pubkey\` to ${join.address || status?.pinnedContact || 'the pinned contact'}`,
+    `- [${reached.request ? 'x' : ' '}] Sent \`vc-request-pubkey\` to ${escapeMarkdown(join.address || status?.pinnedContact || 'the pinned contact')}`,
     `- [${reached.pubkey ? 'x' : ' '}] Received signed \`vc-pubkey\` with the pinned fingerprint`,
     `- [${reached.auth ? 'x' : ' '}] Sent encrypted \`vc-request-with-auth\``,
     `- [${reached.confirmed ? 'x' : ' '}] Received \`vc-contact-confirm\` — verified`,
   ]
-  if (step === 'error') lines.push('', `**Failed:** ${status?.lastError || 'SecureJoin error'}`)
+  if (step === 'error') lines.push('', `**Failed:** ${escapeMarkdown(status?.lastError || 'SecureJoin error')}`)
   if (step === 'cancelled') lines.push('', 'Cancelled. Nothing else will be accepted until you start again.')
   if (pending) lines.push('', 'Waiting for the contact. Keep both mail clients open; greylisting can delay a reply.')
   return {

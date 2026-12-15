@@ -6,6 +6,7 @@ Design rules:
 
 - **Two remote modes:** SecureJoin joins the pinned contact's invite (Delta Chat or any compatible client) and verifies both keys; Autocrypt (legacy) discovers keys from `Autocrypt:` headers. Both use OpenPGP/MIME (RFC 3156). `Chat-Version: 1.0` is only a display-compatibility marker, not a handshake signal.
 - **Hard gate:** `pinnedContact` plus the contact's OpenPGP `pinnedFingerprint` are mandatory in both modes. Messages from any other address are rejected before attachments are written.
+- **Fail-closed outbound encryption:** commands, receipts, session notices and file sends refuse to send when no trusted pinned OpenPGP key is available. Only the explicit Autocrypt connect request is cleartext. Changing the pinned contact, fingerprint, remote mode or SecureJoin auth code clears learned peer trust, handshake state and queued mail so the old key/identity cannot keep receiving mail.
 - **Autocrypt headers stay on:** every outbound message keeps its own `Autocrypt:` header, including after the key has been learned. Autocrypt is stateful, so peers use these headers to track key state, rotations, and recovery. It does not re-run establishment or weaken the pin.
 - **Invites come from the contact:** the bridge never generates a QR. A pasted invite URL (or manually entered fields) supplies the inviter's fingerprint/address/name and the `s=` auth code. The auth code is kept only in local settings and used solely for the IMAP/SMTP handshake; no URL is fetched.
 - **No website calls:** the plugin never fetches the domain in an invite URL. All traffic is IMAP/SMTP to the configured mail host.
@@ -16,6 +17,8 @@ Design rules:
 - **Ported transport:** IMAP IDLE/checkpoint and SMTP sending patterns are adapted from the MIT-licensed [`opencode-email-sync`](https://github.com/Sponn/opencode-email-sync).
 
 ## Install
+
+Requires Node.js 20 or newer for the bundled IMAP/SMTP/parser dependencies.
 
 ### 1. Install the plugin directory
 
@@ -87,7 +90,7 @@ The auth code is stored locally and hidden in the GUI. It is never sent outside 
 4. The bridge stores the key, marks the contact established, and immediately sends a signed + encrypted OpenPGP/MIME confirmation. That first message includes the live `!help` command list.
 5. All subsequent replies from OpenCode are signed and encrypted to that key. The outbound `Autocrypt:` header remains present on every message.
 
-Use **Send Autocrypt request** to trigger the hello again, and optionally enable **Reject plaintext inbound mail** after the key is known. **Reset contact** removes the learned key and returns the bridge to `idle`.
+Use **Send Autocrypt request** to trigger the hello again, and optionally enable **Reject plaintext inbound mail** after the key is known. **Reset contact** removes the learned key and returns the bridge to `idle`. Changing the pinned contact/fingerprint, remote mode or SecureJoin auth code also resets learned trust and queued mail automatically; re-establish the contact before expecting encrypted replies.
 
 Every outbound message includes `Chat-Version: 1.0`. This is only a display-compatibility marker: chat clients that filter ordinary email would otherwise hide handshake mail and replies. It does not enable any invite or handshake protocol.
 
@@ -126,9 +129,9 @@ Send these commands from the pinned contact. They are IRC-style leading `!` line
 | `!watch [session-id\|#n]` | Email completion, failure, idle and decision notices for a session | watch |
 | `!unwatch` | Stop notices for this contact | watch |
 
-The `#n` numbers follow the order printed by `!sessions` (most recently updated project first). Run `!sessions` again if sessions were created or reordered; old numbers can point somewhere else.
+The `#n` numbers are stable per session and are never reused after a session is retired. A project/session keeps the number shown by `!sessions` even when recency changes; new sessions get the next unused number.
 
-A bound `None` session disables the bridge: `!help`, `!sessions`, `!status`, `!unwatch`, `!use` and `!new` still work, but normal prompts are acknowledged and ignored. Watches are cleared when the bridge is disabled.
+A bound `None` session disables the bridge: `!help`, `!sessions`, `!status`, `!unwatch`, `!use` and `!new` still work, but normal prompts are ignored and event/watch mail is suppressed. Replies to pending decision/question codes are rejected while disabled. Watches are cleared when the bridge is disabled; `!use <session>` from that state re-enables the bridge.
 
 Session switches affect the email thread, not any global default. Use **Settings → Autocrypt Bridge → Email session** to pick an open session by title or **None** to disable; switching sends a new email thread with a fresh subject so Delta Chat continues in that session. While working in a session you can also run **Switch email bridge to this session** from the command palette, or use the project/location menu’s **Switch email to this session** item. A message with no session marker falls back to the contact's internal `Autocrypt: <contact>` catch-all. New sessions are created from the Desktop UI or with `!new <title> in <project>` from email. The agent also gets an `autocrypt_sessions` tool so it can answer questions about open projects live.
 
@@ -177,7 +180,7 @@ OPENPGP4FPR:FPR#v=3&s=AUTHCODE&a=you%40example.org&n=Bot+contact
 - **Remote controls**: independent gates for permission decisions, high-risk email approval, questions, session output, terminal tail, project file sending, watch subscriptions, read receipts, and progressive replies with an adjustable interval;
 - **Delete mail after processing** (off by default), **Rescan inbox**, **Reset contact**, and **Save & restart**.
 
-Saved passwords and private keys are hidden; leaving a password field blank keeps the saved value.
+Saved passwords and private keys are hidden; leaving a password field blank keeps the saved value for the same server destination. Changing IMAP/SMTP host, port, security, user or TLS verification requires re-entering the password before testing or saving.
 
 ## Settings reference
 
@@ -229,8 +232,8 @@ All fields can be set in the GUI, in the `options` object, or with environment v
 
 ## Messages and attachments
 
-- **Inbound:** supported attachments (`jpg`, `png`, `gif`, `webp`, `html`, `txt`, `md`, `pdf`) are decoded from the possibly encrypted MIME part, written under `AC_ATTACHMENT_DIR` (default `.opencode/autocrypt-attachments`), and passed to `ctx.session.prompt` as file attachments. Oversized or unsupported files are skipped with a log line.
-- **Outbound:** the agent can call `autocrypt_send_file({ path, text })` to attach a file from the current project to that session's reply. Paths outside the project are refused. The pinned contact can request the same with `!send <project-file>` when file sending is enabled.
+- **Inbound:** supported attachments (`jpg`, `png`, `gif`, `webp`, `html`, `txt`, `md`, `pdf`) are decoded from the possibly encrypted MIME part, written under `AC_ATTACHMENT_DIR` (default `.opencode/autocrypt-attachments`), and passed to `ctx.session.prompt` as file attachments. At most 20 files per message are written, only after sender, pin, SecureJoin, dedupe and command gates pass; oversized or unsupported files are skipped with a log line.
+- **Outbound:** the agent can call `autocrypt_send_file({ path, text })` to attach a file from the current project to that session's reply. Paths outside the project, files over `AC_MAX_ATTACHMENT_BYTES`, or sends while the file-sending gate or email bridge is disabled are refused. The pinned contact can request the same with `!send <project-file>` when file sending is enabled.
 - **Session artifacts:** files created inside the session project (mockup `html`, screenshots `png`/`jpg`, `pdf`, `txt`/`md`) appear as `file` parts in the session context and are attached to the final reply automatically when file sending is enabled. Images no longer carry an invalid `charset` parameter, so Delta Chat and ordinary mail clients render them. Files outside the project or over `AC_MAX_ATTACHMENT_BYTES` are skipped.
 - Each pinned contact gets one default OpenCode session; subjects, threading headers and `!use`/`!new` can route any thread to any open session. Inbound Message-IDs dedupe prompts.
 

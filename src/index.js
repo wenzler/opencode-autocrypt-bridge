@@ -1,7 +1,6 @@
 import { Plugin } from '@opencode/plugin'
 import { createBridge } from './bridge.js'
 import { loadConfig, loadMailConfig } from './config.js'
-import { parseInviteUrl } from './headers.js'
 import { testMailAccount as testMailAccountTransport } from './mail.js'
 import { BridgeRpc } from './rpc.js'
 import { formatSessionDirectory } from './session.js'
@@ -10,6 +9,31 @@ import { applySettingValues, settingsView, storedSettings } from './settings.js'
 const PLUGIN_VERSION = '0.5.36'
 const STORAGE_KEY = 'autocrypt.settings'
 const RUNTIME_KEY = Symbol.for('opencode-autocrypt-bridge.runtime')
+
+function explicitSecret(input, key) {
+  const value = input?.[key]
+  return value !== undefined && value !== null && String(value) !== ''
+}
+
+function imapDestinationChanged(before, after) {
+  return Boolean(after.host) && (
+    before.host !== after.host
+    || before.port !== after.port
+    || before.security !== after.security
+    || before.user !== after.user
+    || before.verifyCertificate !== after.verifyCertificate
+  )
+}
+
+function smtpDestinationChanged(before, after) {
+  return Boolean(after.host) && (
+    before.host !== after.host
+    || before.port !== after.port
+    || before.security !== after.security
+    || before.user !== after.user
+    || before.verifyCertificate !== after.verifyCertificate
+  )
+}
 
 /**
  * OpenCode can load a plugin more than once (hot reload / GUI attach), and an
@@ -36,7 +60,12 @@ async function setupInstance(ctx, slot) {
   const previousStop = slot.stop
   slot.token = token
   slot.stop = null
-  if (previousStop) await previousStop()
+  // Start the previous bridge's stop synchronously (it captures its runtime
+  // before the first await), then hide the old runtime during the async stop
+  // so in-flight RPC handlers cannot restart it.
+  const stopping = previousStop ? Promise.resolve(previousStop()) : Promise.resolve()
+  slot.runtime = null
+  await stopping
 
   const runtime = {
     ctx,
@@ -47,6 +76,7 @@ async function setupInstance(ctx, slot) {
     bridge: null,
     registration: null,
     configError: '',
+    restartQueue: Promise.resolve(),
   }
   slot.runtime = runtime
 
@@ -117,65 +147,126 @@ async function setupInstance(ctx, slot) {
   }
 
   /** Start the bridge when settings are complete; otherwise stay UI-configurable. */
-  const stopBridge = async () => {
-    const current = slot.runtime
-    const bridge = current?.bridge
-    if (current) current.bridge = null
-    if (slot.stop === stopBridge) slot.stop = null
+  const stopBridge = async (current = slot.runtime) => {
+    if (!current) return
+    const bridge = current.bridge
+    if (current.bridge === bridge) current.bridge = null
+    if (slot.runtime === current && slot.stop === stopBridge) slot.stop = null
     if (bridge) await bridge.stop()
   }
 
-  /**
-   * Rebuild the mail bridge from stored settings. Setup calls this guarded so
-   * an older async load cannot overwrite a newer one; RPC calls are unguarded
-   * so even a stale registration can restart the current runtime.
-   */
-  const restart = async (guarded = false) => {
-    const current = slot.runtime
-    if (!current) return currentStatus()
-    if (guarded && (slot.token !== token || slot.runtime !== current)) {
-      // A newer load owns the slot. Let it (or the next guarded restart) start
-      // the bridge instead of leaving the current runtime unconfigured.
-      return restart(false)
+  const stillCurrent = (current, guarded) => (
+    slot.runtime === current && (!guarded || slot.token === token)
+  )
+
+  const restartRuntime = async (current, guarded) => {
+    if (!stillCurrent(current, guarded)) {
+      return slot.runtime ? restart(false) : currentStatus()
     }
-    await stopBridge()
-    current.stored = storedSettings(await current.ctx.storage.get(STORAGE_KEY))
-    if (guarded && (slot.token !== token || slot.runtime !== current)) return restart(false)
+    await stopBridge(current)
+    if (!stillCurrent(current, guarded)) {
+      return slot.runtime ? restart(false) : currentStatus()
+    }
     try {
-      current.cfg = loadConfig({ ...current.options, ...current.stored }, process.env)
-      current.configError = ''
-      current.bridge = await createBridge(current.ctx, current.cfg, {
+      current.stored = storedSettings(await current.ctx.storage.get(STORAGE_KEY))
+    } catch (error) {
+      if (stillCurrent(current, guarded)) {
+        current.cfg = null
+        current.configError = error.message
+        emit(unconfiguredStatus(current))
+      }
+      return currentStatus()
+    }
+    if (!stillCurrent(current, guarded)) {
+      return slot.runtime ? restart(false) : currentStatus()
+    }
+
+    let cfg
+    let bridge
+    try {
+      cfg = loadConfig({ ...current.options, ...current.stored }, process.env)
+      bridge = await createBridge(current.ctx, cfg, {
         onStatus: emit,
         onQuestion: (question) => emit('question', question),
         onQuestionAnswer: (answer) => emit('questionAnswer', answer),
       })
-      if (guarded && (slot.token !== token || slot.runtime !== current)) {
-        const staleBridge = current.bridge
-        current.bridge = null
-        if (staleBridge) await staleBridge.stop()
-        return restart(false)
-      }
-      await current.bridge.start()
-      if (guarded && (slot.token !== token || slot.runtime !== current)) {
-        const staleBridge = current.bridge
-        current.bridge = null
-        if (staleBridge) await staleBridge.stop()
-        return restart(false)
-      }
-      slot.stop = stopBridge
     } catch (error) {
-      current.cfg = null
-      current.configError = error.message
-      emit(unconfiguredStatus(current))
+      if (stillCurrent(current, guarded)) {
+        current.cfg = null
+        current.configError = error.message
+        emit(unconfiguredStatus(current))
+      }
+      return currentStatus()
     }
+    if (!stillCurrent(current, guarded)) {
+      await bridge.stop()
+      return slot.runtime ? restart(false) : currentStatus()
+    }
+
+    current.cfg = cfg
+    current.configError = ''
+    current.bridge = bridge
+    try {
+      await bridge.start()
+    } catch (error) {
+      if (current.bridge === bridge) current.bridge = null
+      await bridge.stop().catch(() => {})
+      if (stillCurrent(current, guarded)) {
+        current.cfg = null
+        current.configError = error.message
+        emit(unconfiguredStatus(current))
+      }
+      return currentStatus()
+    }
+    if (!stillCurrent(current, guarded)) {
+      if (current.bridge === bridge) current.bridge = null
+      await bridge.stop()
+      return slot.runtime ? restart(false) : currentStatus()
+    }
+    slot.stop = stopBridge
     return currentStatus()
+  }
+
+  /**
+   * Rebuild the mail bridge from stored settings. All restarts for one runtime
+   * are serialized; guarded setup restarts also verify token/runtime ownership
+   * after every await so an older async load cannot overwrite a newer one.
+   */
+  const restart = (guarded = false) => {
+    const current = slot.runtime
+    if (!current) return currentStatus()
+    const next = current.restartQueue.then(
+      () => restartRuntime(current, guarded),
+      () => restartRuntime(current, guarded),
+    )
+    current.restartQueue = next.catch(() => {})
+    return next
   }
 
   runtime.registration = await ctx.rpc.register(BridgeRpc, {
     getSettings: async () => settingsView(visibleValues()),
     updateSettings: async (input) => {
       const current = slot.runtime
-      const values = applySettingValues(current.stored, input)
+      const inputValues = input || {}
+      const previousConfig = loadMailConfig(visibleValues(current), process.env)
+      const values = applySettingValues(current.stored, inputValues)
+      const nextConfig = loadMailConfig({ ...current.optionValues, ...values }, process.env)
+      // Never carry a saved/environment password over to a destination chosen
+      // by a settings edit; require the new password to be entered explicitly.
+      if (
+        imapDestinationChanged(previousConfig.imap, nextConfig.imap)
+        && previousConfig.imap.password
+        && !explicitSecret(inputValues, 'imapPassword')
+      ) {
+        throw new Error('Re-enter the IMAP password when changing server settings')
+      }
+      if (
+        smtpDestinationChanged(previousConfig.smtp, nextConfig.smtp)
+        && previousConfig.smtp.password
+        && !explicitSecret(inputValues, 'smtpPassword')
+      ) {
+        throw new Error('Re-enter the SMTP password when changing server settings')
+      }
       // Incomplete settings are allowed to persist so the GUI can be filled
       // in stages. loadConfig() in restart() is the hard gate: no bridge is
       // created until the pinned contact and transport are valid.
@@ -184,25 +275,24 @@ async function setupInstance(ctx, slot) {
       return restart()
     },
     getStatus: currentStatus,
-    parseInvite: async (input) => {
-      const invite = parseInviteUrl(input.invite)
-      if (!invite) throw new Error('Empty invite URL')
-      return {
-        fingerprint: invite.fingerprint,
-        address: invite.address,
-        name: invite.name,
-        version: invite.version,
-        auth: invite.auth,
-        inviteNumber: invite.inviteNumber,
-        relays: invite.relays,
-      }
-    },
     testMailAccount: async (input = {}) => {
       const current = slot.runtime
+      const inputValues = input || {}
+      const previousConfig = loadMailConfig(visibleValues(current), process.env)
       // Reuse the same merge rules as a settings save: blank secret inputs and
       // the redacted invite URL keep their effective values.
-      const merged = applySettingValues(visibleValues(current), input || {})
-      return testMailAccountTransport(loadMailConfig(merged, process.env))
+      const merged = applySettingValues(visibleValues(current), inputValues)
+      const nextConfig = loadMailConfig(merged, process.env)
+      const skipImap = imapDestinationChanged(previousConfig.imap, nextConfig.imap)
+        && Boolean(previousConfig.imap.password)
+        && !explicitSecret(inputValues, 'imapPassword')
+      const skipSmtp = smtpDestinationChanged(previousConfig.smtp, nextConfig.smtp)
+        && Boolean(previousConfig.smtp.password)
+        && !explicitSecret(inputValues, 'smtpPassword')
+      const result = await testMailAccountTransport(nextConfig, { skipImap, skipSmtp })
+      if (skipImap) result.errors.push('IMAP: re-enter the password to test changed server settings')
+      if (skipSmtp) result.errors.push('SMTP: re-enter the password to test changed server settings')
+      return result
     },
     startSecureJoin: async () => {
       if (!slot.runtime?.bridge) throw new Error('Autocrypt Bridge is not configured')
@@ -290,9 +380,11 @@ async function setupInstance(ctx, slot) {
     // A superseded plugin load must not tear down the newer runtime or its
     // registrations; stale handlers now delegate to slot.runtime anyway.
     if (slot.runtime !== runtime || slot.token !== token) return
-    await stopBridge()
+    await stopBridge(runtime)
+    if (slot.runtime !== runtime || slot.token !== token) return
     await tool.dispose()
     await runtime.registration.dispose()
+    if (slot.runtime !== runtime || slot.token !== token) return
     slot.token = null
     if (slot.stop === stopBridge) slot.stop = null
     slot.runtime = null

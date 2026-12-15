@@ -191,27 +191,6 @@ export const BridgeRpc = Rpc.define({
       input: emptyInput,
       output: statusOutput,
     },
-    parseInvite: {
-      input: {
-        type: 'object',
-        properties: { invite: { type: 'string' } },
-        required: ['invite'],
-        additionalProperties: false,
-      },
-      output: {
-        type: 'object',
-        properties: {
-          fingerprint: { type: 'string' },
-          address: { type: 'string' },
-          name: { type: 'string' },
-          version: { type: 'string' },
-          auth: { type: 'string' },
-          inviteNumber: { type: 'string' },
-          relays: { type: 'string' },
-        },
-        additionalProperties: false,
-      },
-    },
     testMailAccount: {
       input: {
         type: 'object',

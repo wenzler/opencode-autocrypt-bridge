@@ -237,3 +237,71 @@ test('reloading the plugin keeps RPC registered and old handlers use the current
   assert.deepEqual(firstCtx.disposals, [], 'late cleanup of the old instance is a no-op')
   await secondDispose()
 })
+
+test('changing a mail destination requires re-entering the stored password', async () => {
+  const storageValues = new Map([['autocrypt.settings', {
+    address: 'bot@example.org',
+    imapHost: 'imap.example.org',
+    imapPassword: 'old-imap-secret',
+    smtpHost: 'smtp.example.org',
+    smtpPassword: 'old-smtp-secret',
+  }]])
+  const handlersOut = { value: null }
+  const ctx = fakeContext(storageValues, handlersOut, [])
+  const dispose = await plugin.setup(ctx)
+  const handlers = handlersOut.value
+
+  const test = await handlers.testMailAccount({
+    imapHost: 'attacker.example',
+    smtpHost: 'attacker.example',
+  })
+  assert.equal(test.imap, false)
+  assert.equal(test.smtp, false)
+  assert.match(test.errors.join(' '), /re-enter the password/i)
+  assert.doesNotMatch(test.errors.join(' '), /did not match|refused|ENOTFOUND/i)
+
+  await assert.rejects(
+    () => handlers.updateSettings({ imapHost: 'attacker.example' }),
+    /Re-enter the IMAP password/,
+  )
+  assert.equal(storageValues.get('autocrypt.settings').imapHost, 'imap.example.org')
+  await dispose()
+})
+
+test('pinned contact bootstrap keys are redacted and blank saves preserve them', async () => {
+  const storageValues = new Map()
+  const handlersOut = { value: null }
+  const ctx = fakeContext(storageValues, handlersOut, [])
+  const dispose = await plugin.setup(ctx)
+  const handlers = handlersOut.value
+
+  await handlers.updateSettings({ pinnedContactKey: 'PUBLIC-KEY-MATERIAL' })
+  const visible = await handlers.getSettings({})
+  assert.equal(visible.pinnedContactKey, '')
+  assert.equal(visible.hasPinnedContactKey, true)
+  assert.equal(storageValues.get('autocrypt.settings').pinnedContactKey, 'PUBLIC-KEY-MATERIAL')
+
+  await handlers.updateSettings({ pinnedContactKey: '', address: 'bot@example.org' })
+  assert.equal(storageValues.get('autocrypt.settings').pinnedContactKey, 'PUBLIC-KEY-MATERIAL')
+  await dispose()
+})
+
+test('replacing an invite URL drops the previous invite auth code', async () => {
+  const storageValues = new Map()
+  const handlersOut = { value: null }
+  const ctx = fakeContext(storageValues, handlersOut, [])
+  const dispose = await plugin.setup(ctx)
+  const handlers = handlersOut.value
+  const fingerprint = '669AE77C1D829C65258FC4F8F220CFCAEAA9A4CE'
+  const oldUrl = `https://example.org/#${fingerprint}&v=3&a=me%40example.net&s=OLDOLDOLDOLD`
+  const newUrl = `https://example.org/#${fingerprint}&v=3&a=me%40example.net&s=NEWNEWNEWNEW`
+
+  await handlers.updateSettings({ inviteUrl: oldUrl, secureJoinAuth: 'OLDOLDOLDOLD' })
+  assert.equal(storageValues.get('autocrypt.settings').secureJoinAuth, 'OLDOLDOLDOLD')
+  await handlers.updateSettings({ inviteUrl: newUrl })
+  assert.equal(storageValues.get('autocrypt.settings').secureJoinAuth, undefined)
+  const visible = await handlers.getSettings({})
+  assert.doesNotMatch(visible.inviteUrl, /NEWNEWNEWNEW|OLDOLDOLDOLD/)
+  assert.equal(visible.hasSecureJoinAuth, true)
+  await dispose()
+})

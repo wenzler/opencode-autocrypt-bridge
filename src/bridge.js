@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { readFile, realpath } from 'node:fs/promises'
+import { constants } from 'node:fs'
+import { open, realpath } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
@@ -24,6 +25,7 @@ import {
   createSender,
   parseIncoming,
   rescanMailbox,
+  saveInboundAttachments,
   secureJoinFrom,
   startImap,
 } from './mail.js'
@@ -56,13 +58,32 @@ const hashId = (value) => `msg_ac_${createHash('sha256').update(String(value)).d
 async function safeProjectPath(root, candidate) {
   const target = path.resolve(candidate)
   if (!root || (target !== root && !target.startsWith(`${root}${path.sep}`))) return ''
+  let realTarget
   try {
-    const [realRoot, realTarget] = await Promise.all([realpath(root), realpath(target)])
-    if (realTarget !== realRoot && !realTarget.startsWith(`${realRoot}${path.sep}`)) return ''
+    const [realRoot, resolved] = await Promise.all([realpath(root), realpath(target)])
+    if (resolved !== realRoot && !resolved.startsWith(`${realRoot}${path.sep}`)) return ''
+    realTarget = resolved
   } catch {
     return ''
   }
-  return target
+  return realTarget
+}
+
+/**
+ * Open the canonical file once, check the size on that descriptor, then read
+ * from the same descriptor. Avoids stat/read races and refuses symlink swaps.
+ */
+async function readFileWithinLimit(target, maxBytes) {
+  const flags = constants.O_RDONLY | (constants.O_NOFOLLOW || 0)
+  const handle = await open(target, flags)
+  try {
+    const info = await handle.stat()
+    if (!info.isFile() || info.size > maxBytes) return null
+    const content = await handle.readFile()
+    return content.byteLength <= maxBytes ? content : null
+  } finally {
+    await handle.close().catch(() => {})
+  }
 }
 
 /** Normalize remote-supplied notes so they cannot forge metadata lines. */
@@ -216,6 +237,9 @@ export async function createBridge(ctx, cfg, options = {}) {
   const controller = new AbortController()
   // A retired bridge must never overwrite state loaded by its replacement.
   let retired = false
+  // During a graceful stop the old bridge still owns the lease while its
+  // in-flight sends settle; allow those final outbox updates to persist.
+  let allowFinalSaves = false
   const leaseOwner = randomUUID()
   let leaseAttempted = false
   let leaseHeld = false
@@ -225,7 +249,7 @@ export async function createBridge(ctx, cfg, options = {}) {
   const state = await loadState(ctx)
   const persistState = state.save.bind(state)
   state.save = async () => {
-    if (retired || controller.signal.aborted) return
+    if ((retired || controller.signal.aborted) && !allowFinalSaves) return
     await persistState()
   }
   pruneRecords(state.data.pending)
@@ -233,22 +257,81 @@ export async function createBridge(ctx, cfg, options = {}) {
   pruneRecords(state.data.retries)
   pruneRecords(state.data.quarantine)
 
-  // Queued raw messages belong to one pinned identity and trust state. If the
-  // pin, fingerprint or remote mode changed, stale mail must never be retried
-  // against the new configuration.
+  // Peer trust, handshake state and queued mail belong to one pinned identity.
+  // Changing the pin, remote mode or SecureJoin secret must never keep using
+  // the old learned key, verified flag or recipients, even if the user did not
+  // press Reset contact first.
   const outboxTrust = [
     cfg.pinned.contact,
     cfg.pinned.fingerprint,
     cfg.remote.mode,
     Boolean(cfg.pinned.secureJoin?.auth),
   ].join('|')
-  const previousTrust = state.data.meta.autocryptOutboxTrust
-  if (previousTrust && previousTrust !== outboxTrust) {
-    state.data.outbox = []
-    log('Discarded queued replies after a pinned-contact or trust change')
+  const trust = {
+    contact: cfg.pinned.contact,
+    fingerprint: cfg.pinned.fingerprint,
+    mode: cfg.remote.mode,
+    address: cfg.address,
+    identity: selfFingerprint,
+    authHash: cfg.pinned.secureJoin?.auth
+      ? createHash('sha256').update(cfg.pinned.secureJoin.auth).digest('hex').slice(0, 16)
+      : '',
   }
+  const previousTrust = state.data.meta.autocryptTrust
+  const previousOutboxTrust = state.data.meta.autocryptOutboxTrust
+  const trustChanged = Boolean(
+    (previousTrust && (
+      previousTrust.contact !== trust.contact
+      || previousTrust.fingerprint !== trust.fingerprint
+      || previousTrust.mode !== trust.mode
+      || (previousTrust.address && previousTrust.address !== trust.address)
+      || (previousTrust.identity && previousTrust.identity !== trust.identity)
+      || previousTrust.authHash !== trust.authHash
+    ))
+    || (!previousTrust && previousOutboxTrust && previousOutboxTrust !== outboxTrust),
+  )
+  const pinnedPeer = cfg.pinned.contact ? state.data.peers[cfg.pinned.contact] : undefined
+  let peerMismatch = false
+  if (pinnedPeer?.keydata) {
+    try {
+      peerMismatch = (await keyFingerprint(pinnedPeer.keydata)) !== cfg.pinned.fingerprint
+    } catch {
+      peerMismatch = true
+    }
+  }
+  const secureJoinState = state.data.handshake.secureJoin
+  const handshakeMismatch = Boolean(
+    (secureJoinState?.fingerprint && secureJoinState.fingerprint !== cfg.pinned.fingerprint)
+    || (secureJoinState?.address && secureJoinState.address !== cfg.pinned.contact),
+  )
+  if (trustChanged || peerMismatch || handshakeMismatch) {
+    const previousContact = String(
+      (previousTrust && previousTrust.contact)
+      || (previousOutboxTrust ? previousOutboxTrust.split('|')[0] : '')
+      || secureJoinState?.address
+      || '',
+    )
+    state.data.peers = {}
+    state.data.handshake = { phase: 'idle', established: false, verified: false, lastError: '' }
+    state.data.outbox = []
+    state.data.pending = {}
+    state.data.questions = {}
+    if (previousContact && previousContact !== cfg.pinned.contact) {
+      for (const contact of Object.keys(state.data.sessions)) {
+        if (contact !== cfg.pinned.contact) delete state.data.sessions[contact]
+      }
+      for (const contact of Object.keys(state.data.watches)) {
+        if (contact !== cfg.pinned.contact) delete state.data.watches[contact]
+      }
+      for (const [sessionID, contact] of Object.entries(state.data.sessionContacts)) {
+        if (contact !== cfg.pinned.contact) delete state.data.sessionContacts[sessionID]
+      }
+    }
+    delete state.data.meta.autocryptBootstrapAt
+    log('Reset stored peer trust and queued mail after a pinned-contact or trust change')
+  }
+  state.data.meta.autocryptTrust = trust
   state.data.meta.autocryptOutboxTrust = outboxTrust
-  await state.save()
 
   const store = {
     get(key) {
@@ -284,6 +367,8 @@ export async function createBridge(ctx, cfg, options = {}) {
     return cfg.allowedContacts.includes(from)
   }
 
+  const emailDisabled = () => Boolean(cfg.pinned.contact && state.data.sessions[cfg.pinned.contact] === '')
+
   function track(promise) {
     const tracked = Promise.resolve(promise)
     tasks.add(tracked)
@@ -299,6 +384,9 @@ export async function createBridge(ctx, cfg, options = {}) {
     const next = previous.then(task, task)
     const settled = next.catch((error) => log(`Session ${sessionID} failed: ${error.message}`))
     queues.set(sessionID, settled)
+    settled.then(() => {
+      if (queues.get(sessionID) === settled) queues.delete(sessionID)
+    })
     track(settled)
     return next
   }
@@ -385,6 +473,7 @@ export async function createBridge(ctx, cfg, options = {}) {
 
   /** Session inventory shared by the GUI, email commands and the agent tool. */
   async function listSessions() {
+    assertLeaseOwner()
     let response
     try {
       response = await ctx.session.list({ limit: 100, order: 'desc' })
@@ -513,9 +602,20 @@ export async function createBridge(ctx, cfg, options = {}) {
   }
 
   async function sessionDirectoryExists(catalog, directory) {
-    const needle = String(directory || '').trim().toLowerCase()
-    return (catalog.sessions || []).some((session) => String(session.directory || '').toLowerCase() === needle)
-      || String(ctx.location.directory || '').toLowerCase() === needle
+    const wanted = String(directory || '').trim()
+    if (!wanted) return false
+    const candidates = [
+      ...(catalog.sessions || []).map((session) => session.directory),
+      ctx.location.directory,
+    ].filter(Boolean)
+    for (const candidate of candidates) {
+      try {
+        if (await realpath(String(candidate)) === await realpath(wanted)) return true
+      } catch {
+        if (path.resolve(String(candidate)) === path.resolve(wanted)) return true
+      }
+    }
+    return false
   }
 
   async function getStatus() {
@@ -536,6 +636,7 @@ export async function createBridge(ctx, cfg, options = {}) {
       } catch {}
     }
     const handshake = state.data.handshake
+    const peerMatchesPin = Boolean(peer?.keydata && learnedFingerprint && learnedFingerprint === cfg.pinned.fingerprint)
     const joinPending = cfg.remote.mode === 'securejoin' && Boolean(cfg.pinned.secureJoin?.auth)
     const lastReceiptAt = Math.max(0, ...Object.values(state.data.sent)
       .map((entry) => Number(entry?.receiptAt) || 0))
@@ -551,9 +652,9 @@ export async function createBridge(ctx, cfg, options = {}) {
       pinnedContact: cfg.pinned.contact,
       pinnedFingerprint: cfg.pinned.fingerprint,
       learnedFingerprint,
-      established: Boolean(handshake.established || (!joinPending && peer?.keydata)),
-      verified: Boolean(handshake.verified),
-      handshake: String(handshake.phase || (!joinPending && peer?.keydata ? 'ready' : 'idle')),
+      established: Boolean(peerMatchesPin && (handshake.established || (!joinPending && cfg.remote.mode === 'autocrypt'))),
+      verified: Boolean(handshake.verified && peerMatchesPin),
+      handshake: String(handshake.phase || (!joinPending && peerMatchesPin ? 'ready' : 'idle')),
       secureJoin: {
         status: String(handshake.secureJoin?.status || 'idle'),
         address: String(handshake.secureJoin?.address || ''),
@@ -610,6 +711,16 @@ export async function createBridge(ctx, cfg, options = {}) {
         const session = await ctx.session.get({ sessionID })
         if (session?.location?.directory) return path.resolve(String(session.location.directory))
       } catch {}
+      try {
+        // A session in another project is not returned by the project-scoped
+        // getter; resolve its real directory from the full catalog instead of
+        // treating the current project as its sandbox.
+        const response = await ctx.session.list()
+        const raw = Array.isArray(response) ? response : (response?.data || [])
+        const session = raw.find((entry) => String(entry?.id || '') === String(sessionID))
+        const directory = session?.location?.directory
+        if (directory) return path.resolve(String(directory))
+      } catch {}
     }
     return path.resolve(String(ctx.location.directory || '.'))
   }
@@ -634,12 +745,11 @@ export async function createBridge(ctx, cfg, options = {}) {
   function findPending(collection, from, code) {
     const needle = normalizeCode(code)
     if (!needle) return undefined
-    return Object.values(collection).find((entry) => (
-      entry
-      && entry.from === from
-      && (normalizeCode(entry.code) === needle
-        || String(entry.requestID || entry.formID || '').toLowerCase().startsWith(needle.toLowerCase()))
+    const matches = Object.values(collection).filter((entry) => (
+      entry && entry.from === from && normalizeCode(entry.code) === needle
     ))
+    // Never guess between colliding codes or accept a raw request-ID prefix.
+    return matches.length === 1 ? matches[0] : undefined
   }
 
   function watchersFor(sessionID) {
@@ -656,6 +766,7 @@ export async function createBridge(ctx, cfg, options = {}) {
   }
 
   async function sendSessionNotice(sessionID, subject, text, kind = 'session-notice', skipContacts = []) {
+    if (emailDisabled()) return
     for (const to of watchRecipients(sessionID, skipContacts)) {
       const watch = state.data.watches[to] || {}
       await transmit({
@@ -703,7 +814,19 @@ export async function createBridge(ctx, cfg, options = {}) {
     watchAnnounced.set(sessionID, announced)
   }
 
+  /** Existing history is not "new" output for a freshly started watch. */
+  async function baselineWatch(sessionID) {
+    if (!sessionID) return
+    try {
+      const messages = (await ctx.session.context({ sessionID })) || []
+      markWatchResult(sessionID, messages
+        .filter((entry) => entry?.type === 'assistant' && !entry.error)
+        .map((entry) => entry.id))
+    } catch {}
+  }
+
   async function handlePermissionAsked(data = {}) {
+    if (emailDisabled()) return
     const requestID = String(data.id || data.requestID || '')
     if (!requestID || announcedDecisions.has(requestID) || state.data.pending[requestID]) return
     const sessionID = String(data.sessionID || '')
@@ -764,6 +887,7 @@ export async function createBridge(ctx, cfg, options = {}) {
   }
 
   async function handleFormCreated(data = {}) {
+    if (emailDisabled()) return
     const form = data.form || {}
     const formID = String(form.id || '')
     if (!formID || announcingQuestions.has(formID) || state.data.questions[formID]) return
@@ -912,6 +1036,7 @@ export async function createBridge(ctx, cfg, options = {}) {
   }
 
   async function handleSessionEvent(event) {
+    if (emailDisabled()) return
     const data = event.data || {}
     const sessionID = String(data.sessionID || '')
     if (!sessionID || retired || controller.signal.aborted) return
@@ -948,6 +1073,7 @@ export async function createBridge(ctx, cfg, options = {}) {
 
   /** Send throttled working updates while one prompted session is running. */
   async function handleProgressEvent(event) {
+    if (emailDisabled()) return
     const data = event.data || {}
     const sessionID = String(data.sessionID || '')
     const active = progress.get(sessionID)
@@ -962,25 +1088,31 @@ export async function createBridge(ctx, cfg, options = {}) {
     active.text += delta
     // With progressive mail disabled the buffer still feeds the final mail,
     // but no working mail is emitted.
-    if (active.sendProgress === false) return
+    if (active.sendProgress === false || active.sending) return
     const configuredInterval = Number(cfg.remote.progressIntervalMs)
     const interval = Number.isFinite(configuredInterval) && configuredInterval >= 0
       ? configuredInterval
       : 20_000
     const now = Date.now()
     if (now - active.lastSentAt < interval) return
-    const chunk = active.text.slice(active.sentLength).trim()
+    const cut = active.text.length
+    const chunk = active.text.slice(active.sentLength, cut).trim()
     if (!chunk) return
-    active.lastSentAt = now
-    active.sentLength = active.text.length
-    await transmit({
-      to: active.from,
-      sessionID,
-      inReplyTo: active.inReplyTo,
-      subject: active.subject,
-      headers: ['X-OpenCode-Notice: progress'],
-      text: `[Working on ${sessionID}…]\n\n${chunk}`,
-    })
+    active.sending = true
+    try {
+      await transmit({
+        to: active.from,
+        sessionID,
+        inReplyTo: active.inReplyTo,
+        subject: active.subject,
+        headers: ['X-OpenCode-Notice: progress'],
+        text: `[Working on ${sessionID}…]\n\n${chunk}`,
+      })
+      active.sentLength = cut
+      active.lastSentAt = Date.now()
+    } finally {
+      active.sending = false
+    }
   }
 
   async function handleEvent(event) {
@@ -1005,8 +1137,13 @@ export async function createBridge(ctx, cfg, options = {}) {
   function startEvents() {
     if (!ctx.event?.subscribe || typeof ctx.event.subscribe !== 'function') return
     eventsTask = (async () => {
+      let eventQueue = Promise.resolve()
       for await (const event of ctx.event.subscribe({ types: BRIDGE_WATCH_EVENTS, signal: controller.signal })) {
-        track(handleEvent(event)).catch((error) => log(`Event ${event.type} failed: ${error.message}`))
+        const run = eventQueue
+          .then(() => handleEvent(event))
+          .catch((error) => log(`Event ${event.type} failed: ${error.message}`))
+        eventQueue = run
+        track(run)
       }
     })()
     track(eventsTask).catch((error) => {
@@ -1058,11 +1195,10 @@ export async function createBridge(ctx, cfg, options = {}) {
     let contentType = inner.contentType
     const peerKey = explicitPeerKey || cfg.pinned.keyB64 || state.data.peers[to]?.keydata
     if (!encrypt) return { body, contentType }
-    // A first Autocrypt request may need cleartext so the contact can learn
-    // our key. Once a key is known, encryption must never silently fail.
+    // Only an explicit bootstrap request may be cleartext. Replies, commands,
+    // receipts and file sends fail closed when no trusted key is available.
     if (!peerKey) {
-      log(`No Autocrypt key for ${to}; sending cleartext so the peer can learn ours`)
-      return { body, contentType }
+      throw new Error(`No trusted OpenPGP key for ${to}; refusing to send unencrypted mail`)
     }
     try {
       const armored = await encryptMimeImpl(inner.entity, identity, [peerKey])
@@ -1139,6 +1275,8 @@ export async function createBridge(ctx, cfg, options = {}) {
       if (!due.length) return
       for (const entry of due) {
         if (controller.signal.aborted) break
+        if (!state.data.outbox.some((candidate) => candidate?.id === entry.id)) continue
+        if (!force && Number(entry.nextAt || 0) > Date.now()) continue
         // Only the currently pinned contact may receive a retried message, and
         // cleartext bootstrap mail must not outlive a newly learned peer key.
         const staleCleartext = entry.encrypted !== true
@@ -1189,6 +1327,9 @@ export async function createBridge(ctx, cfg, options = {}) {
 
   async function transmit({ to, text, attachments = [], inReplyTo, subject, headers = [], encrypt = true, sessionID = '' }) {
     if (retired || controller.signal.aborted) throw new Error('Bridge is stopping')
+    assertLeaseOwner()
+    to = String(to || '').trim().toLowerCase()
+    if (!to || !allowed(to)) throw new Error('Refusing to send mail to a non-pinned recipient')
     const protectedBody = await protect(buildInnerMime({ text, attachments }), to, encrypt)
     const domain = cfg.address.split('@')[1] || 'localhost'
     const messageId = `${Date.now()}.${randomUUID()}@${domain}`
@@ -1213,6 +1354,9 @@ export async function createBridge(ctx, cfg, options = {}) {
       headers: [...headers, ...receiptHeaders],
     })
     const encrypted = protectedBody.contentType.includes('encrypted')
+    if (retired || controller.signal.aborted || (leaseAttempted && !leaseHeld)) {
+      throw new Error('Bridge is stopping')
+    }
     let queued = false
     try {
       await sender.send(raw, to)
@@ -1309,14 +1453,23 @@ export async function createBridge(ctx, cfg, options = {}) {
 
   async function sendFile({ sessionID, filePath, text }) {
     assertLeaseOwner()
+    if (emailDisabled()) return { content: 'Email bridge is disabled; no project files are being sent.' }
+    if (cfg.remote.sendFiles === false) {
+      return { content: 'Sending project files by email is disabled in the GUI.' }
+    }
     const to = contactForSession(sessionID)
-    if (!to) return { content: 'This session is not linked to an Autocrypt contact' }
+    if (!to || !allowed(String(to).toLowerCase())) {
+      return { content: 'This session is not linked to an Autocrypt contact' }
+    }
     const root = await sessionRoot(sessionID)
     const target = await safeProjectPath(root, path.resolve(root, String(filePath)))
     if (!target) {
       return { content: 'Refusing to send a file outside the project directory' }
     }
-    const content = await readFile(target)
+    const content = await readFileWithinLimit(target, cfg.maxAttachmentBytes)
+    if (!content) {
+      return { content: `Refusing to send a file larger than ${cfg.maxAttachmentBytes} bytes or one that is not a regular file` }
+    }
     const filename = safeFilename(path.basename(target))
     await transmit({
       to,
@@ -1355,12 +1508,12 @@ export async function createBridge(ctx, cfg, options = {}) {
         if (!ALLOWED_ATTACHMENT_TYPES.has(contentType)) continue
         let content
         try {
-          content = await readFile(target)
+          content = await readFileWithinLimit(target, cfg.maxAttachmentBytes)
         } catch (error) {
           log(`Skipping session file ${filename}: ${error.message}`)
           continue
         }
-        if (!content.byteLength || content.byteLength > cfg.maxAttachmentBytes) continue
+        if (!content || !content.byteLength || content.byteLength > cfg.maxAttachmentBytes) continue
         const key = `${filename}:${content.byteLength}`
         if (seen.has(key)) continue
         seen.add(key)
@@ -1565,7 +1718,7 @@ export async function createBridge(ctx, cfg, options = {}) {
       return false
     }
     const inner = parseRawHeaders(opened.data)
-    const step = secureJoinFrom(outer, inner)
+    const step = secureJoinFrom(outer, inner, false)
     if (step?.step !== 'vc-pubkey' || step.auth !== invite.auth) return false
 
     const autocrypt = parseAutocryptHeader(inner.get('autocrypt'), cfg.pinned.contact)
@@ -1611,9 +1764,18 @@ export async function createBridge(ctx, cfg, options = {}) {
     if (state.data.handshake.secureJoin?.cancelledAt) return false
     const invite = pendingSecureJoin()
     if (!invite || message.secureJoin?.step !== 'vc-contact-confirm') return false
+    const confirmSeenId = `securejoin-confirm:${message.messageId}`
+    if (String(state.data.handshake.secureJoin?.status || '') !== 'auth-sent') {
+      log('Ignoring SecureJoin confirmation outside the auth-sent state')
+      return false
+    }
     if (!message.encrypted || !message.signatureVerified) {
       log('Ignoring unsigned or unencrypted SecureJoin confirmation')
       return false
+    }
+    if (seenBefore(confirmSeenId)) {
+      log('Ignoring replayed SecureJoin confirmation')
+      return true
     }
     const peerKey = message.autocrypt?.keydata || state.data.peers[from]?.keydata || ''
     if (!peerKey) return false
@@ -1627,6 +1789,7 @@ export async function createBridge(ctx, cfg, options = {}) {
       log(`Ignoring SecureJoin confirmation with fingerprint ${peerFingerprint}`)
       return false
     }
+    await markSeen(confirmSeenId)
     state.data.peers[from] = {
       keydata: peerKey,
       fingerprint: peerFingerprint,
@@ -1687,6 +1850,7 @@ export async function createBridge(ctx, cfg, options = {}) {
 
   /** Choose the OpenCode session for one inbound email. */
   async function resolveInboundSession(from, message, command) {
+    const wasDisabled = emailDisabled()
     if (command?.command === 'use') {
       if (/^(none|off|disable|disabled)$/i.test(String(command.argument || '').trim())) {
         state.data.sessions[from] = ''
@@ -1697,6 +1861,13 @@ export async function createBridge(ctx, cfg, options = {}) {
       const catalog = await listSessions()
       const match = resolveSessionRef(catalog.sessions, command.argument, orderedSessions(catalog))
       if (!match) throw new Error(`Unknown session "${command.argument}"; use !sessions to list sessions`)
+      if (wasDisabled) {
+        // An explicit !use from the disabled state re-enables the bridge and
+        // becomes the new default session, so later replies stay enabled.
+        state.data.sessions[from] = match.id
+        state.data.sessionContacts[match.id] = from
+        await state.save()
+      }
       await rememberThread(message.messageId, match.id, from)
       return { sessionID: match.id, reason: 'use', note: `Using session ${match.id} (${match.title})` }
     }
@@ -1706,7 +1877,7 @@ export async function createBridge(ctx, cfg, options = {}) {
       try {
         current = await ctx.session.get({ sessionID: fallback })
       } catch {}
-      const created = await createAndBindSession(command.argument, current?.location?.directory, false)
+      const created = await createAndBindSession(command.argument, current?.location?.directory, wasDisabled)
       await rememberThread(message.messageId, created.sessionID, from)
       return {
         sessionID: created.sessionID,
@@ -1744,6 +1915,10 @@ export async function createBridge(ctx, cfg, options = {}) {
   }
 
   async function answerDecision(from, message, command) {
+    if (emailDisabled()) {
+      await sendCommandReply(from, message, '', 'Email bridge is disabled; no permission decisions are accepted.', 'disabled')
+      return
+    }
     if (!cfg.remote.decisions) {
       await sendCommandReply(from, message, '', 'Permission decisions by email are disabled in Settings → Autocrypt Bridge → Remote controls.', 'error')
       return
@@ -1768,6 +1943,7 @@ export async function createBridge(ctx, cfg, options = {}) {
       : (wantsAlways && pending.options.includes('always') ? 'always' : 'once')
     const note = decision === 'reject' ? cleanRemoteNote(command.rest) : ''
     try {
+      assertNotStopping()
       await ctx.permission.reply({
         sessionID: pending.sessionID,
         requestID: pending.requestID,
@@ -1785,6 +1961,10 @@ export async function createBridge(ctx, cfg, options = {}) {
   }
 
   async function answerQuestion(from, message, command) {
+    if (emailDisabled()) {
+      await sendCommandReply(from, message, '', 'Email bridge is disabled; no question answers are accepted.', 'disabled')
+      return
+    }
     if (!cfg.remote.questions) {
       await sendCommandReply(from, message, '', 'Multiple-choice answers by email are disabled in Settings → Autocrypt Bridge → Remote controls.', 'error')
       return
@@ -1799,13 +1979,14 @@ export async function createBridge(ctx, cfg, options = {}) {
       await sendCommandReply(from, message, pending.sessionID, `${parsed.error}\n\nUse: !answer ${pending.code} 1`, 'error')
       return
     }
-    if (pending.submittedAt) return
+    if (pending.answered || pending.repliedAt || pending.submittedAt) return
     const entries = Object.entries(parsed.answer).map(([key, value]) => ({ key, value }))
     pending.submittedAt = Date.now()
     pending.lastAnswer = entries
     pending.completionNotified = false
     await state.save()
     try {
+      assertNotStopping()
       await onQuestionAnswer({
         formID: pending.formID,
         sessionID: pending.sessionID,
@@ -1935,6 +2116,7 @@ export async function createBridge(ctx, cfg, options = {}) {
           at: Date.now(),
         }
         await state.save()
+        await baselineWatch(target)
         return `Watching session ${target}. You will get an encrypted mail when it finishes, fails or asks for a decision. Use !unwatch to stop.`
       }
       case 'unwatch': {
@@ -1969,6 +2151,7 @@ export async function createBridge(ctx, cfg, options = {}) {
     if (attempts >= INBOUND_MAX_ATTEMPTS) {
       state.data.quarantine[id] = { ...record, quarantinedAt: now }
       delete state.data.retries[id]
+      pruneRecords(state.data.quarantine)
       state.data.meta.lastInboundWarning = `Quarantined message ${id}: ${record.lastError}`
       await state.save()
       log(`Quarantined inbound message ${id} after ${attempts} failures: ${record.lastError}`)
@@ -1976,12 +2159,13 @@ export async function createBridge(ctx, cfg, options = {}) {
       return 'skip'
     }
     state.data.retries[id] = record
+    pruneRecords(state.data.retries)
     await state.save()
     log(`Inbound message ${id} will be retried (${attempts}/${INBOUND_MAX_ATTEMPTS}): ${record.lastError}`)
     return false
   }
 
-  async function handle(raw) {
+  async function processIncoming(raw) {
     if (leaseAttempted && !leaseHeld) return false
     if (retired || controller.signal.aborted) return true
     let message
@@ -2010,6 +2194,7 @@ export async function createBridge(ctx, cfg, options = {}) {
           log,
           cfg.pinned,
           state.data.peers[cfg.pinned.contact]?.keydata,
+          { persistAttachments: false },
         )
       } catch (error) {
         // Permanent rejections cannot be fixed by retrying; consuming them
@@ -2031,7 +2216,11 @@ export async function createBridge(ctx, cfg, options = {}) {
       } catch (error) {
         log(`SecureJoin confirmation failed: ${error.message}`)
       }
-      if (cfg.remote.mode === 'securejoin' && cfg.pinned.secureJoin?.auth && !state.data.handshake.verified) {
+      if (message.secureJoin?.step) {
+        log(`Ignoring unaccepted SecureJoin step ${message.secureJoin.step}`)
+        return done()
+      }
+      if (cfg.remote.mode === 'securejoin' && !state.data.handshake.verified) {
         log(`Ignoring ${from}: waiting for SecureJoin verification`)
         return done()
       }
@@ -2093,6 +2282,10 @@ export async function createBridge(ctx, cfg, options = {}) {
       }
 
       if (command && LOCAL_ONLY_COMMANDS.has(command.command)) {
+        if (emailDisabled() && !['sessions', 'help', 'status', 'unwatch', 'new', 'default'].includes(command.command)) {
+          await sendCommandReply(from, message, '', 'Email bridge is disabled; use !use <session> or bind a session locally.', 'disabled')
+          return done()
+        }
         const catalog = await listSessions()
         const text = await localCommandReply(from, message, command, catalog, sessionID, resolution)
         await sendCommandReply(from, message, sessionID, text)
@@ -2111,11 +2304,17 @@ export async function createBridge(ctx, cfg, options = {}) {
         return done()
       }
 
+      // Persist attachments only for a prompt that passed sender, pin,
+      // verification, dedupe and command gates.
+      const attachments = message.attachments.length
+        ? await saveInboundAttachments(cfg, message.attachments, message.messageId, log)
+        : []
+
       await enqueue(sessionID, async () => {
         const current = sessionStatus.get(sessionID)
         const wasBusy = inFlight.has(sessionID) || current === 'busy' || current === 'retry'
         inFlight.add(sessionID)
-        const files = message.attachments.map((attachment) => ({
+        const files = attachments.map((attachment) => ({
           uri: attachment.uri,
           name: attachment.filename,
           description: attachment.description,
@@ -2143,6 +2342,7 @@ export async function createBridge(ctx, cfg, options = {}) {
           // the structured `metadata` field so it can never be echoed back into
           // the conversation and mistaken for something the contact wrote.
           const text = command?.rest || message.text || '(message contained no plain text)'
+          assertNotStopping()
           const promptResult = await ctx.session.prompt({
             sessionID,
             id: promptId,
@@ -2156,7 +2356,7 @@ export async function createBridge(ctx, cfg, options = {}) {
               messageId: message.messageId,
               sessionID,
               note: resolution.note,
-              attachments: message.attachments.map((a) => a.filename),
+              attachments: attachments.map((a) => a.filename),
             },
           })
           // Once accepted, a later failure must not cause a duplicate prompt.
@@ -2184,7 +2384,10 @@ export async function createBridge(ctx, cfg, options = {}) {
             // message is committed to the session context. In that case the
             // streamed deltas are the only copy of the leading output, so prefer
             // them over the (possibly empty) context replies.
-            const finalSource = active.text.length > replies.length ? active.text : replies
+            // Committed assistant output for this prompt is authoritative. The
+            // streamed buffer is only a fallback when a run stops before the
+            // assistant message is committed (question/permission).
+            const finalSource = replies || active.text
             const remaining = unreportedRemainder(finalSource, mailedText)
             const attachments = await attachmentsFromSession(assistantMessages, sessionID)
             const terminalText = remaining || (sentProgress ? `Completed in session ${sessionID}.` : '')
@@ -2245,12 +2448,15 @@ export async function createBridge(ctx, cfg, options = {}) {
     }
   }
 
+  function assertNotStopping() {
+    if (retired || controller.signal.aborted) throw new Error('Bridge is stopping')
+    assertLeaseOwner()
+  }
+
   async function readLease() {
-    try {
-      return normalizeLease(await ctx.storage.get(LEASE_KEY))
-    } catch {
-      return null
-    }
+    // Propagate storage failures: treating an unreadable lease as free would
+    // let a second bridge steal a mailbox another process is still serving.
+    return normalizeLease(await ctx.storage.get(LEASE_KEY))
   }
 
   async function acquireLease() {
@@ -2303,6 +2509,7 @@ export async function createBridge(ctx, cfg, options = {}) {
     }
     controller.abort()
     const held = leaseHeld
+    allowFinalSaves = Boolean(release && held)
     leaseHeld = false
     if (leaseTimer) clearInterval(leaseTimer)
     leaseTimer = null
@@ -2325,6 +2532,7 @@ export async function createBridge(ctx, cfg, options = {}) {
     } finally {
       if (deadline) clearTimeout(deadline)
     }
+    allowFinalSaves = false
     if (release && held) await releaseLease(true)
     log(release ? 'Stopped' : `Stopped: ${reason || 'mail lease lost'}`)
   }
@@ -2371,6 +2579,20 @@ export async function createBridge(ctx, cfg, options = {}) {
       return false
     }
     leaseHeld = true
+    try {
+      await state.save()
+    } catch (error) {
+      leaseHeld = false
+      await releaseLease(true)
+      const reason = `Could not save bridge state: ${error.message}`
+      state.data.handshake.lastError = reason
+      log(reason)
+      void getStatus().then(onStatus).catch((statusError) => log(`Status event failed: ${statusError.message}`))
+      return false
+    }
+    for (const watch of Object.values(state.data.watches || {})) {
+      if (watch?.sessionID) await baselineWatch(watch.sessionID)
+    }
     started = true
     startLeaseHeartbeat()
     log(`Listening for Autocrypt mail at ${cfg.address} (${cfg.imap.mailbox})`)
@@ -2391,6 +2613,15 @@ export async function createBridge(ctx, cfg, options = {}) {
     }
     void getStatus().then(onStatus).catch((error) => log(`Status event failed: ${error.message}`))
     return true
+  }
+
+  // Serialize inbound processing across the live IDLE loop and rescan RPC so
+  // two paths can never pass seenBefore/markSeen or prompt the same mail twice.
+  let mailboxChain = Promise.resolve()
+  function handle(raw) {
+    const next = mailboxChain.then(() => processIncoming(raw), () => processIncoming(raw))
+    mailboxChain = next.catch(() => {})
+    return next
   }
 
   return {

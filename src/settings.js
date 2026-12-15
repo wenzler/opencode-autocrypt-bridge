@@ -55,7 +55,7 @@ export const SETTING_SPECS = {
 export const SETTING_KEYS = Object.keys(SETTING_SPECS)
 
 export const SECRET_KEYS = new Set([
-  'imapPassword', 'smtpPassword', 'privateKeyArmored', 'keyPassphrase', 'secureJoinAuth',
+  'imapPassword', 'smtpPassword', 'pinnedContactKey', 'privateKeyArmored', 'keyPassphrase', 'secureJoinAuth',
 ])
 
 export const HOST_KEYS = new Set(['imapHost', 'smtpHost'])
@@ -141,6 +141,22 @@ export function applySettingValues(stored = {}, input = {}) {
     if (key === 'inviteUrl') {
       const incoming = String(value).trim()
       if (previousInvite && incoming === previousRedacted && !hasInviteSecret(incoming)) continue
+      // A new invite must not inherit the previous invite's auth code or
+      // legacy invite number. The GUI re-supplies new values when "Fill
+      // SecureJoin fields" is used; otherwise stale secrets are dropped.
+      if (previousInvite && incoming && incoming !== previousInvite) {
+        const explicitAuth = input.secureJoinAuth
+        if (explicitAuth === undefined || explicitAuth === null || explicitAuth === '') {
+          delete values.secureJoinAuth
+        }
+        const incomingNumber = input.secureJoinInviteNumber
+        if (
+          incomingNumber === undefined || incomingNumber === null || incomingNumber === ''
+          || String(incomingNumber) === String(stored.secureJoinInviteNumber || '')
+        ) {
+          delete values.secureJoinInviteNumber
+        }
+      }
     }
     let storedValue = value
     if (HOST_KEYS.has(key)) storedValue = normalizeHost(value)

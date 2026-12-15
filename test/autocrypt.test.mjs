@@ -30,6 +30,7 @@ function harness(fingerprint, options = {}) {
     smtpPassword: 'test',
     pinnedContact: 'contact@example.net',
     pinnedFingerprint: fingerprint,
+    remoteMode: 'autocrypt',
     generateKey: false,
     attachmentDir: '/tmp/opencode-autocrypt-bridge-test',
   }, {})
