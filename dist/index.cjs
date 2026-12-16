@@ -140087,7 +140087,7 @@ var BridgeRpc = rpc_exports.define({
 });
 
 // src/index.js
-var PLUGIN_VERSION = "0.5.38";
+var PLUGIN_VERSION = "0.5.39";
 var STORAGE_KEY = "autocrypt.settings";
 var RUNTIME_KEY = Symbol.for("opencode-autocrypt-bridge.runtime");
 function explicitSecret(input, key5) {
@@ -140120,18 +140120,22 @@ async function setupInstance(ctx, slot) {
   const stopping = previousStop ? Promise.resolve(previousStop()) : Promise.resolve();
   slot.runtime = null;
   await stopping;
+  if (slot.token !== token2) return async () => {
+  };
+  const stored = storedSettings(await ctx.storage.get(STORAGE_KEY));
+  if (slot.token !== token2) return async () => {
+  };
   const runtime = {
     ctx,
     options: ctx.options || {},
     optionValues: storedSettings(ctx.options || {}),
-    stored: storedSettings(await ctx.storage.get(STORAGE_KEY)),
+    stored,
     cfg: null,
     bridge: null,
     registration: null,
     configError: "",
     restartQueue: Promise.resolve()
   };
-  slot.runtime = runtime;
   const statusView = (status, current = slot.runtime) => ({
     pluginVersion: PLUGIN_VERSION,
     running: false,
@@ -140353,6 +140357,12 @@ async function setupInstance(ctx, slot) {
       return { accepted: true };
     }
   });
+  if (slot.token !== token2) {
+    await runtime.registration.dispose().catch(() => {
+    });
+    return async () => {
+    };
+  }
   const tool = await ctx.tool.transform((editor) => {
     editor.add({
       name: "autocrypt_send_file",
@@ -140386,6 +140396,15 @@ async function setupInstance(ctx, slot) {
       }
     });
   });
+  if (slot.token !== token2) {
+    await tool.dispose().catch(() => {
+    });
+    await runtime.registration.dispose().catch(() => {
+    });
+    return async () => {
+    };
+  }
+  slot.runtime = runtime;
   await restart(true);
   let disposed = false;
   const dispose = async () => {

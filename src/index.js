@@ -6,7 +6,7 @@ import { BridgeRpc } from './rpc.js'
 import { formatSessionDirectory } from './session.js'
 import { applySettingValues, settingsView, storedSettings } from './settings.js'
 
-const PLUGIN_VERSION = '0.5.38'
+const PLUGIN_VERSION = '0.5.39'
 const STORAGE_KEY = 'autocrypt.settings'
 const RUNTIME_KEY = Symbol.for('opencode-autocrypt-bridge.runtime')
 
@@ -66,19 +66,21 @@ async function setupInstance(ctx, slot) {
   const stopping = previousStop ? Promise.resolve(previousStop()) : Promise.resolve()
   slot.runtime = null
   await stopping
+  if (slot.token !== token) return async () => {}
 
+  const stored = storedSettings(await ctx.storage.get(STORAGE_KEY))
+  if (slot.token !== token) return async () => {}
   const runtime = {
     ctx,
     options: ctx.options || {},
     optionValues: storedSettings(ctx.options || {}),
-    stored: storedSettings(await ctx.storage.get(STORAGE_KEY)),
+    stored,
     cfg: null,
     bridge: null,
     registration: null,
     configError: '',
     restartQueue: Promise.resolve(),
   }
-  slot.runtime = runtime
 
   const statusView = (status, current = slot.runtime) => ({
     pluginVersion: PLUGIN_VERSION,
@@ -336,6 +338,10 @@ async function setupInstance(ctx, slot) {
       return { accepted: true }
     },
   })
+  if (slot.token !== token) {
+    await runtime.registration.dispose().catch(() => {})
+    return async () => {}
+  }
 
   const tool = await ctx.tool.transform((editor) => {
     editor.add({
@@ -370,7 +376,13 @@ async function setupInstance(ctx, slot) {
       },
     })
   })
+  if (slot.token !== token) {
+    await tool.dispose().catch(() => {})
+    await runtime.registration.dispose().catch(() => {})
+    return async () => {}
+  }
 
+  slot.runtime = runtime
   await restart(true)
 
   let disposed = false
