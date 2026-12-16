@@ -137455,12 +137455,12 @@ async function createBridge(ctx, cfg, options2 = {}) {
     assertLeaseOwner();
     let response2;
     try {
-      response2 = await ctx.session.list({ limit: 100, order: "desc" });
+      response2 = await ctx.session.list({ limit: 100, order: "desc", parentID: null });
     } catch {
       response2 = await ctx.session.list();
     }
     const raw = Array.isArray(response2) ? response2 : response2?.data || [];
-    const sessions = raw.map((session) => ({
+    const sessions = raw.filter((session) => !String(session?.parentID || session?.parentId || session?.parent_id || "").trim()).map((session) => ({
       id: String(session.id || ""),
       title: String(session.title || "(untitled)"),
       projectID: String(session.projectID || ""),
@@ -140087,7 +140087,7 @@ var BridgeRpc = rpc_exports.define({
 });
 
 // src/index.js
-var PLUGIN_VERSION = "0.5.37";
+var PLUGIN_VERSION = "0.5.38";
 var STORAGE_KEY = "autocrypt.settings";
 var RUNTIME_KEY = Symbol.for("opencode-autocrypt-bridge.runtime");
 function explicitSecret(input, key5) {

@@ -196,6 +196,31 @@ test('established replies keep the Autocrypt header and Chat-Version marker', as
   assert.match(h.sent[1].raw, /multipart\/encrypted/)
 })
 
+test('subagent child sessions are excluded from the session catalog and aliases', async () => {
+  const bot = await keyPair('bot@example.org')
+  const contact = await keyPair('contact@example.net')
+  const h = harness(contact.fingerprint, {
+    sessions: [
+      {
+        id: 'session-root', title: 'Main desktop session', projectID: 'project-1',
+        agent: 'build', location: { directory: '/work/alpha' }, time: { created: 1, updated: 3 },
+      },
+      {
+        id: 'session-child', title: 'Explore query changelog', projectID: 'project-1',
+        parentID: 'session-root', agent: 'explore', location: { directory: '/work/alpha' },
+        time: { created: 2, updated: 4 },
+      },
+    ],
+  })
+  const bridge = await createBridge(h.ctx, h.cfg, { identity: bot, sender: h.sender, log: () => {} })
+
+  const catalog = await bridge.listSessions()
+  assert.deepEqual(catalog.sessions.map((session) => session.id), ['session-root'])
+  assert.equal(catalog.projects[0].sessionCount, 1)
+  const persisted = await h.ctx.storage.get('autocrypt.state')
+  assert.deepEqual(Object.keys(persisted.aliases), ['session-root'])
+})
+
 test('a mismatched Autocrypt fingerprint is rejected without sending anything', async () => {
   const bot = await keyPair('bot2@example.org')
   const contact = await keyPair('contact2@example.net')

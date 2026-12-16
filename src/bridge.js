@@ -476,21 +476,25 @@ export async function createBridge(ctx, cfg, options = {}) {
     assertLeaseOwner()
     let response
     try {
-      response = await ctx.session.list({ limit: 100, order: 'desc' })
+      // OpenCode 2.5 exposes subagent/child sessions in the same session list;
+      // only top-level sessions are selectable as Desktop tabs/sessions.
+      response = await ctx.session.list({ limit: 100, order: 'desc', parentID: null })
     } catch {
       response = await ctx.session.list()
     }
     const raw = Array.isArray(response) ? response : (response?.data || [])
-    const sessions = raw.map((session) => ({
-      id: String(session.id || ''),
-      title: String(session.title || '(untitled)'),
-      projectID: String(session.projectID || ''),
-      directory: String(session.location?.directory || ''),
-      agent: String(session.agent || ''),
-      model: session.model ? `${session.model.providerID}/${session.model.id}` : '',
-      created: Number(session.time?.created) || 0,
-      updated: Number(session.time?.updated) || 0,
-    })).filter((session) => session.id)
+    const sessions = raw
+      .filter((session) => !String(session?.parentID || session?.parentId || session?.parent_id || '').trim())
+      .map((session) => ({
+        id: String(session.id || ''),
+        title: String(session.title || '(untitled)'),
+        projectID: String(session.projectID || ''),
+        directory: String(session.location?.directory || ''),
+        agent: String(session.agent || ''),
+        model: session.model ? `${session.model.providerID}/${session.model.id}` : '',
+        created: Number(session.time?.created) || 0,
+        updated: Number(session.time?.updated) || 0,
+      })).filter((session) => session.id)
     // Seed aliases by creation order so an upgrade cannot hand #1 to whichever
     // session happened to be most recently active.
     const unaliased = sessions
