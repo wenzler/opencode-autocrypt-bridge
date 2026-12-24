@@ -62,6 +62,9 @@ const statusOutput = {
     lastReceiptAt: { type: 'number' },
     queuedReplies: { type: 'number' },
     nextReplyRetryAt: { type: 'number' },
+    openQuestions: { type: 'number' },
+    stalledAnswers: { type: 'number' },
+    lastQuestionWarning: { type: 'string' },
   },
   additionalProperties: false,
 }

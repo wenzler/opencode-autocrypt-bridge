@@ -13,7 +13,7 @@ import { createBridge } from '../src/bridge.js'
 import { loadConfig } from '../src/config.js'
 import { decryptMessage, keyFingerprint } from '../src/crypto.js'
 import { armorToBase64, autocryptHeader } from '../src/headers.js'
-import { extractArmored } from '../src/mime.js'
+import { extractArmored, parseRawHeaders } from '../src/mime.js'
 import { parseSessionCommand } from '../src/session.js'
 
 async function keyPair(email) {
@@ -343,6 +343,251 @@ test('multiple-choice answers are forwarded to the GUI form responder', async ()
   }])
   await bridge.confirmQuestionReply({ formID: 'frm-1', ok: true })
   assert.ok(h.sent.some((entry) => entry.raw.includes('X-OpenCode-Command: question-answered')))
+})
+
+test('multiple-choice answers are completed directly through the server form API', async () => {
+  const contact = await keyPair('contact@example.net')
+  const h = harness(await keyFingerprint(contact.publicB64))
+  const formReplies = []
+  h.ctx.session.form = {
+    async reply(input) { formReplies.push(input) },
+  }
+  const bridge = await createBridge(h.ctx, h.cfg, {
+    sender: h.sender,
+    log: () => {},
+    onQuestionAnswer: async () => { throw new Error('GUI fallback should not run') },
+  })
+  await bridge.process(contactMail(contact))
+  const form = {
+    id: 'frm-direct',
+    sessionID: 'session-1',
+    title: 'Choose output',
+    metadata: { kind: 'question' },
+    fields: [{
+      key: 'q0',
+      title: 'Format',
+      type: 'string',
+      options: [{ value: 'diff', label: 'Diff' }, { value: 'html', label: 'HTML' }],
+    }],
+  }
+  await bridge.processEvent({ type: 'form.created', data: { form } })
+  const code = decisionCode(form.id)
+  await bridge.process(contactReply(contact, {
+    messageId: '<question-direct@example.net>',
+    text: `!answer ${code} 2`,
+  }))
+
+  assert.deepEqual(formReplies, [{
+    sessionID: 'session-1',
+    formID: 'frm-direct',
+    answer: { q0: 'html' },
+  }])
+  let headers = h.sent.map((entry) => parseRawHeaders(entry.raw))
+  assert.equal(headers.filter((entry) => entry.get('x-opencode-command') === 'question-answered').length, 1)
+  assert.equal(headers.filter((entry) => entry.get('x-opencode-command') === 'error').length, 0)
+
+  // A late form.replied event for the same submitted answer must not mail twice.
+  await bridge.processEvent({ type: 'form.replied', data: { id: form.id } })
+  headers = h.sent.map((entry) => parseRawHeaders(entry.raw))
+  assert.equal(headers.filter((entry) => entry.get('x-opencode-command') === 'question-answered').length, 1)
+  const persisted = await h.ctx.storage.get('autocrypt.state')
+  assert.equal(persisted.questions[form.id].completionNotified, true)
+  assert.equal(persisted.questions[form.id].answered, true)
+})
+
+test('an unconfirmed GUI question answer times out, asks for retry, and accepts it', async () => {
+  const contact = await keyPair('contact@example.net')
+  const h = harness(await keyFingerprint(contact.publicB64))
+  const answers = []
+  const bridge = await createBridge(h.ctx, h.cfg, {
+    sender: h.sender,
+    log: () => {},
+    questionReplyTimeoutMs: 25,
+    onQuestionAnswer: async (input) => { answers.push(input) },
+  })
+  await bridge.process(contactMail(contact))
+  const form = {
+    id: 'frm-timeout',
+    sessionID: 'session-1',
+    title: 'Choose output',
+    metadata: { kind: 'question' },
+    fields: [{
+      key: 'q0',
+      title: 'Format',
+      type: 'string',
+      options: [{ value: 'diff', label: 'Diff' }, { value: 'html', label: 'HTML' }],
+    }],
+  }
+  await bridge.processEvent({ type: 'form.created', data: { form } })
+  const code = decisionCode(form.id)
+  await bridge.process(contactReply(contact, {
+    messageId: '<question-timeout-first@example.net>',
+    text: `!answer ${code} 1`,
+  }))
+  assert.equal(answers.length, 1)
+  await new Promise((resolve) => setTimeout(resolve, 70))
+
+  let headers = h.sent.map((entry) => parseRawHeaders(entry.raw))
+  assert.equal(headers.filter((entry) => entry.get('x-opencode-command') === 'error').length, 1)
+  let texts = await sentTexts(h.sent, bridge.getIdentity())
+  assert.ok(texts.some((text) => /did not confirm answer/.test(text) && /Retry with: !answer/.test(text)))
+  let persisted = await h.ctx.storage.get('autocrypt.state')
+  assert.equal(persisted.questions[form.id].submittedAt, 0)
+
+  await bridge.process(contactReply(contact, {
+    messageId: '<question-timeout-second@example.net>',
+    text: `!answer ${code} 2`,
+  }))
+  assert.equal(answers.length, 2)
+  await bridge.confirmQuestionReply({ formID: form.id, ok: true })
+  headers = h.sent.map((entry) => parseRawHeaders(entry.raw))
+  assert.equal(headers.filter((entry) => entry.get('x-opencode-command') === 'error').length, 1)
+  assert.equal(headers.filter((entry) => entry.get('x-opencode-command') === 'question-answered').length, 1)
+  persisted = await h.ctx.storage.get('autocrypt.state')
+  assert.equal(persisted.questions[form.id].completionNotified, true)
+})
+
+test('question health exposes open and stalled answers and clears after cancellation', async () => {
+  const contact = await keyPair('contact@example.net')
+  const h = harness(await keyFingerprint(contact.publicB64))
+  const bridge = await createBridge(h.ctx, h.cfg, {
+    sender: h.sender,
+    log: () => {},
+    questionReplyTimeoutMs: 5000,
+    onQuestionAnswer: async () => {},
+  })
+  await bridge.process(contactMail(contact))
+  const form = {
+    id: 'frm-health',
+    sessionID: 'session-1',
+    title: 'Choose output',
+    metadata: { kind: 'question' },
+    fields: [{
+      key: 'q0',
+      title: 'Format',
+      type: 'string',
+      options: [{ value: 'diff', label: 'Diff' }, { value: 'html', label: 'HTML' }],
+    }],
+  }
+  await bridge.processEvent({ type: 'form.created', data: { form } })
+  let status = await bridge.getStatus()
+  assert.equal(status.openQuestions, 1)
+  assert.equal(status.stalledAnswers, 0)
+  assert.equal(status.lastQuestionWarning, '')
+
+  await bridge.process(contactReply(contact, {
+    messageId: '<question-health@example.net>',
+    text: `!answer ${decisionCode(form.id)} 1`,
+  }))
+  status = await bridge.getStatus()
+  assert.equal(status.openQuestions, 1)
+  assert.equal(status.stalledAnswers, 1)
+
+  await bridge.processEvent({ type: 'form.cancelled', data: { id: form.id } })
+  status = await bridge.getStatus()
+  assert.equal(status.openQuestions, 0)
+  assert.equal(status.stalledAnswers, 0)
+  assert.match(status.lastQuestionWarning, /cancelled before the email answer could be applied/)
+  const headers = h.sent.map((entry) => parseRawHeaders(entry.raw))
+  assert.equal(headers.filter((entry) => entry.get('x-opencode-command') === 'error').length, 1)
+})
+
+test('a timeout probes the form state and confirms a completed form instead of failing', async () => {
+  const contact = await keyPair('contact@example.net')
+  const h = harness(await keyFingerprint(contact.publicB64))
+  const answers = []
+  h.ctx.session.form = {
+    async get(input) {
+      assert.deepEqual(input, { sessionID: 'session-1', formID: 'frm-timeout-check' })
+      return { id: input.formID, state: { status: 'answered', answer: { q0: 'diff' } } }
+    },
+  }
+  const bridge = await createBridge(h.ctx, h.cfg, {
+    sender: h.sender,
+    log: () => {},
+    questionReplyTimeoutMs: 25,
+    onQuestionAnswer: async (input) => { answers.push(input) },
+  })
+  await bridge.process(contactMail(contact))
+  const form = {
+    id: 'frm-timeout-check',
+    sessionID: 'session-1',
+    title: 'Choose output',
+    metadata: { kind: 'question' },
+    fields: [{
+      key: 'q0',
+      title: 'Format',
+      type: 'string',
+      options: [{ value: 'diff', label: 'Diff' }, { value: 'html', label: 'HTML' }],
+    }],
+  }
+  await bridge.processEvent({ type: 'form.created', data: { form } })
+  await bridge.process(contactReply(contact, {
+    messageId: '<question-timeout-check@example.net>',
+    text: `!answer ${decisionCode(form.id)} 1`,
+  }))
+  assert.equal(answers.length, 1)
+  await new Promise((resolve) => setTimeout(resolve, 70))
+  const headers = h.sent.map((entry) => parseRawHeaders(entry.raw))
+  assert.equal(headers.filter((entry) => entry.get('x-opencode-command') === 'error').length, 0)
+  assert.equal(headers.filter((entry) => entry.get('x-opencode-command') === 'question-answered').length, 1)
+  const status = await bridge.getStatus()
+  assert.equal(status.openQuestions, 0)
+  assert.equal(status.stalledAnswers, 0)
+  assert.equal(status.lastQuestionWarning, '')
+})
+
+test('a failed direct form reply reports health and can be retried once', async () => {
+  const contact = await keyPair('contact@example.net')
+  const h = harness(await keyFingerprint(contact.publicB64))
+  let fail = true
+  const replies = []
+  h.ctx.session.form = {
+    async reply(input) {
+      replies.push(input)
+      if (fail) throw new Error('form API unavailable')
+    },
+  }
+  const bridge = await createBridge(h.ctx, h.cfg, { sender: h.sender, log: () => {} })
+  await bridge.process(contactMail(contact))
+  const form = {
+    id: 'frm-direct-fail',
+    sessionID: 'session-1',
+    title: 'Choose output',
+    metadata: { kind: 'question' },
+    fields: [{
+      key: 'q0',
+      title: 'Format',
+      type: 'string',
+      options: [{ value: 'diff', label: 'Diff' }, { value: 'html', label: 'HTML' }],
+    }],
+  }
+  await bridge.processEvent({ type: 'form.created', data: { form } })
+  const code = decisionCode(form.id)
+  await bridge.process(contactReply(contact, {
+    messageId: '<question-direct-fail-1@example.net>',
+    text: `!answer ${code} 1`,
+  }))
+  let status = await bridge.getStatus()
+  assert.equal(status.openQuestions, 1)
+  assert.equal(status.stalledAnswers, 0)
+  assert.match(status.lastQuestionWarning, /form API unavailable/)
+  let headers = h.sent.map((entry) => parseRawHeaders(entry.raw))
+  assert.equal(headers.filter((entry) => entry.get('x-opencode-command') === 'error').length, 1)
+
+  fail = false
+  await bridge.process(contactReply(contact, {
+    messageId: '<question-direct-fail-2@example.net>',
+    text: `!answer ${code} 2`,
+  }))
+  assert.equal(replies.length, 2)
+  headers = h.sent.map((entry) => parseRawHeaders(entry.raw))
+  assert.equal(headers.filter((entry) => entry.get('x-opencode-command') === 'error').length, 1)
+  assert.equal(headers.filter((entry) => entry.get('x-opencode-command') === 'question-answered').length, 1)
+  status = await bridge.getStatus()
+  assert.equal(status.openQuestions, 0)
+  assert.equal(status.stalledAnswers, 0)
+  assert.equal(status.lastQuestionWarning, '')
 })
 
 test('watch subscriptions email completion notices and !peek reads session context', async () => {

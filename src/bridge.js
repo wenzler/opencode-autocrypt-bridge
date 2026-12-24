@@ -125,6 +125,7 @@ const INBOUND_RETRY_BASE_MS = 10_000
 const INBOUND_RETRY_MAX_MS = 5 * 60_000
 
 const WATCH_RECHECK_MS = 250
+const QUESTION_REPLY_TIMEOUT_MS = 30_000
 const STOP_SETTLE_MS = 500
 
 const STATE_RECORD_LIMIT = 200
@@ -215,6 +216,7 @@ export async function createBridge(ctx, cfg, options = {}) {
   const onStatus = options.onStatus || (() => {})
   const onQuestion = options.onQuestion || (() => {})
   const onQuestionAnswer = options.onQuestionAnswer || (() => {})
+  const questionReplyTimeoutMs = Number(options.questionReplyTimeoutMs) || QUESTION_REPLY_TIMEOUT_MS
   const identity = options.identity || await loadIdentity(ctx, cfg)
   const selfFingerprint = await keyFingerprint(identity.publicB64)
   const leaseTtlMs = Number(options.leaseTtlMs) || LEASE_TTL_MS
@@ -351,6 +353,7 @@ export async function createBridge(ctx, cfg, options = {}) {
   const watchAnnounced = new Map()
   const pendingWatch = new Map()
   const watchRechecks = new Map()
+  const questionReplyTimers = new Map()
   const tasks = new Set()
   let eventsTask = null
   let imapTask = null
@@ -647,6 +650,11 @@ export async function createBridge(ctx, cfg, options = {}) {
     const retryTimes = state.data.outbox
       .map((entry) => Number(entry?.nextAt) || 0)
       .filter((value) => value > 0)
+    const openQuestionRecords = Object.values(state.data.questions || {})
+      .filter((entry) => entry && !entry.answered && !entry.repliedAt)
+    const openQuestions = openQuestionRecords.length
+    const stalledAnswers = openQuestionRecords
+      .filter((entry) => Boolean(entry.submittedAt) && !entry.completionNotified).length
     return {
       running: started,
       remoteMode: cfg.remote.mode,
@@ -678,6 +686,9 @@ export async function createBridge(ctx, cfg, options = {}) {
       lastReceiptAt,
       queuedReplies: state.data.outbox.length,
       nextReplyRetryAt: retryTimes.length ? Math.min(...retryTimes) : 0,
+      openQuestions,
+      stalledAnswers,
+      lastQuestionWarning: String(state.data.meta.lastQuestionWarning || ''),
     }
   }
 
@@ -943,12 +954,121 @@ export async function createBridge(ctx, cfg, options = {}) {
     }
   }
 
-  async function handleFormSettled(data = {}) {
+  function clearQuestionReplyTimer(formID) {
+    const timer = questionReplyTimers.get(formID)
+    if (!timer) return
+    clearTimeout(timer)
+    questionReplyTimers.delete(formID)
+  }
+
+  function scheduleQuestionReplyTimeout(pending, submittedAt) {
+    clearQuestionReplyTimer(pending.formID)
+    const timer = setTimeout(() => {
+      questionReplyTimers.delete(pending.formID)
+      void expireQuestionReply(pending.formID, submittedAt).catch((error) => {
+        log(`Question reply timeout check failed: ${error.message}`)
+      })
+    }, questionReplyTimeoutMs)
+    timer.unref?.()
+    questionReplyTimers.set(pending.formID, timer)
+  }
+
+  async function currentFormStatus(pending) {
+    if (typeof ctx.session?.form?.get !== 'function') return ''
+    try {
+      const detail = await ctx.session.form.get({
+        sessionID: pending.sessionID,
+        formID: pending.formID,
+      })
+      return String(detail?.state?.status || detail?.status || '')
+    } catch {
+      return ''
+    }
+  }
+
+  async function expireQuestionReply(formID, submittedAt) {
+    if (retired || controller.signal.aborted) return
+    const pending = state.data.questions[formID]
+    if (!pending || pending.submittedAt !== submittedAt || pending.completionNotified || pending.answered || pending.repliedAt) return
+    // Some hosts complete the form without delivering a confirmation event or
+    // RPC report. Check the form directly before declaring the answer stalled.
+    const formStatus = await currentFormStatus(pending)
+    if (formStatus === 'answered') {
+      await confirmQuestionReply({ formID, ok: true })
+      return
+    }
+    if (formStatus === 'cancelled') {
+      await handleFormSettled({ id: formID }, 'form.cancelled')
+      return
+    }
+    const warning = `Question ${pending.code}: answer was accepted for delivery but not confirmed within ${Math.max(1, Math.round(questionReplyTimeoutMs / 1000))} seconds.`
+    pending.submittedAt = 0
+    pending.lastAnswer = []
+    state.data.meta.lastQuestionWarning = warning
+    await state.save()
+    await transmit({
+      to: pending.from,
+      sessionID: pending.sessionID,
+      subject: `Re: Question: ${pending.title}`,
+      headers: ['X-OpenCode-Command: error'],
+      text: [
+        `The desktop did not confirm answer ${pending.code} within ${Math.max(1, Math.round(questionReplyTimeoutMs / 1000))} seconds.`,
+        'The session may still be waiting.',
+        `Retry with: !answer ${pending.code} <choice>`,
+      ].join('\n'),
+    })
+  }
+
+  async function handleFormSettled(data = {}, type = '') {
     const formID = String(data.id || data.formID || '')
+    clearQuestionReplyTimer(formID)
     const pending = state.data.questions[formID]
     if (!pending || pending.answered) return
+    const submitted = Boolean(pending.submittedAt) && !pending.completionNotified
     pending.answered = true
     pending.repliedAt = Date.now()
+    if (type === 'form.cancelled') {
+      pending.submittedAt = 0
+      pending.completionNotified = true
+      if (submitted) {
+        state.data.meta.lastQuestionWarning = `Question ${pending.code}: the form was cancelled before the email answer could be applied.`
+      }
+      await state.save()
+      if (submitted) {
+        try {
+          await transmit({
+            to: pending.from,
+            sessionID: pending.sessionID,
+            subject: `Re: Question: ${pending.title}`,
+            headers: ['X-OpenCode-Command: error'],
+            text: `Question ${pending.code} was cancelled before the email answer could be applied. Ask the session to raise the question again.`,
+          })
+        } catch (error) {
+          log(`Could not send question cancellation mail: ${error.message}`)
+        }
+      }
+      return
+    }
+    if (submitted) {
+      pending.submittedAt = 0
+      pending.completionNotified = true
+      if (String(state.data.meta.lastQuestionWarning || '').startsWith(`Question ${pending.code}:`)) {
+        delete state.data.meta.lastQuestionWarning
+      }
+      await state.save()
+      try {
+        await transmit({
+          to: pending.from,
+          sessionID: pending.sessionID,
+          subject: `Re: Question: ${pending.title}`,
+          headers: ['X-OpenCode-Command: question-answered'],
+          text: `Question ${pending.code} was completed. The session can continue.`,
+        })
+      } catch (error) {
+        log(`Could not send question completion mail: ${error.message}`)
+      }
+      return
+    }
     await state.save()
   }
 
@@ -1126,8 +1246,8 @@ export async function createBridge(ctx, cfg, options = {}) {
       case 'permission.asked': return handlePermissionAsked(data)
       case 'permission.replied': return handlePermissionReplied(data)
       case 'form.created': return handleFormCreated(data)
-      case 'form.replied':
-      case 'form.cancelled': return handleFormSettled(data)
+      case 'form.replied': return handleFormSettled(data, 'form.replied')
+      case 'form.cancelled': return handleFormSettled(data, 'form.cancelled')
       case 'session.text.delta': return handleProgressEvent(event)
       case 'session.status':
       case 'session.idle':
@@ -1985,46 +2105,76 @@ export async function createBridge(ctx, cfg, options = {}) {
     }
     if (pending.answered || pending.repliedAt || pending.submittedAt) return
     const entries = Object.entries(parsed.answer).map(([key, value]) => ({ key, value }))
-    pending.submittedAt = Date.now()
+    const submittedAt = Date.now()
+    pending.submittedAt = submittedAt
     pending.lastAnswer = entries
     pending.completionNotified = false
     await state.save()
+    // OpenCode's server plugin API can complete native forms directly. The GUI
+    // event remains as a fallback for older hosts, but its delivery is not
+    // acknowledged, so it must not fail silently or suppress retries forever.
+    const directReply = typeof ctx.session?.form?.reply === 'function'
     try {
       assertNotStopping()
-      await onQuestionAnswer({
-        formID: pending.formID,
-        sessionID: pending.sessionID,
-        answer: entries,
-      })
+      if (directReply) {
+        await ctx.session.form.reply({
+          sessionID: pending.sessionID,
+          formID: pending.formID,
+          answer: parsed.answer,
+        })
+      } else {
+        await onQuestionAnswer({
+          formID: pending.formID,
+          sessionID: pending.sessionID,
+          answer: entries,
+        })
+        if (pending.submittedAt === submittedAt && !pending.completionNotified && !pending.answered && !pending.repliedAt) {
+          scheduleQuestionReplyTimeout(pending, submittedAt)
+        }
+      }
     } catch (error) {
+      clearQuestionReplyTimer(pending.formID)
       pending.submittedAt = 0
+      pending.lastAnswer = []
       pending.completionNotified = false
+      state.data.meta.lastQuestionWarning = `Question ${pending.code}: ${error.message}`
       await state.save()
       await sendCommandReply(from, message, pending.sessionID, `Could not forward the answer: ${error.message}`, 'error')
+      return
+    }
+    if (directReply) {
+      await confirmQuestionReply({ formID: pending.formID, ok: true })
     }
   }
 
   async function confirmQuestionReply({ formID, ok, error = '' }) {
     assertLeaseOwner()
-    const pending = state.data.questions[String(formID || '')]
+    const id = String(formID || '')
+    clearQuestionReplyTimer(id)
+    const pending = state.data.questions[id]
     if (!pending || pending.completionNotified) return
     if (!ok && (pending.answered || pending.repliedAt)) return
     pending.completionNotified = true
     if (ok) {
       pending.answered = true
       pending.repliedAt = Date.now()
+      if (String(state.data.meta.lastQuestionWarning || '').startsWith(`Question ${pending.code}:`)) {
+        delete state.data.meta.lastQuestionWarning
+      }
       await state.save()
       await transmit({
         to: pending.from,
         sessionID: pending.sessionID,
         subject: `Re: Question: ${pending.title}`,
         headers: ['X-OpenCode-Command: question-answered'],
-        text: `Question ${pending.code} was completed on the desktop. The session can continue.`,
+        text: `Question ${pending.code} was completed. The session can continue.`,
       })
       return
     }
     pending.submittedAt = 0
     pending.repliedAt = 0
+    pending.lastAnswer = []
+    state.data.meta.lastQuestionWarning = `Question ${pending.code}: ${error || 'the desktop could not complete the form'}`
     await state.save()
     await transmit({
       to: pending.from,
@@ -2521,6 +2671,8 @@ export async function createBridge(ctx, cfg, options = {}) {
     outboxTimer = null
     for (const timer of watchRechecks.values()) clearTimeout(timer)
     watchRechecks.clear()
+    for (const timer of questionReplyTimers.values()) clearTimeout(timer)
+    questionReplyTimers.clear()
     pendingWatch.clear()
     progress.clear()
     void Promise.resolve(finalStatus).then(onStatus).catch((error) => log(`Status event failed: ${error.message}`))

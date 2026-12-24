@@ -330,6 +330,9 @@ export default Plugin.define({
           ...(current.nextReplyRetryAt ? [`Next reply retry: ${new Date(current.nextReplyRetryAt).toLocaleString()}`] : []),
           `Quarantined inbound: ${current.quarantinedInbound ?? 0}`,
           ...(current.lastInboundWarning ? [`Inbound warning: ${current.lastInboundWarning}`] : []),
+          `Open questions: ${current.openQuestions ?? 0}`,
+          `Unconfirmed question answers: ${current.stalledAnswers ?? 0}`,
+          ...(current.lastQuestionWarning ? [`Question warning: ${current.lastQuestionWarning}`] : []),
           ...(current.lastError ? [`Last error: ${current.lastError}`] : []),
         ]
         return lines.join("\n")
