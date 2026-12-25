@@ -81444,6 +81444,8 @@ __export(model_exports, {
   Model: () => model_exports,
   Overlays: () => Overlays2,
   Promotion: () => Promotion,
+  Realtime: () => Realtime,
+  RealtimeAuth: () => RealtimeAuth,
   ReasoningField: () => ReasoningField,
   Ref: () => Ref3,
   Settings: () => Settings2,
@@ -81784,7 +81786,12 @@ var Info4 = Schema_exports.Struct({
   name: Schema_exports.String,
   metadata: optional3(Schema_exports.Record(Schema_exports.String, Schema_exports.Any)),
   methods: Schema_exports.Array(Method),
-  connections: Schema_exports.Array(connection_exports.Info)
+  connections: Schema_exports.Array(connection_exports.Info),
+  experimental: optional3(Schema_exports.Struct({
+    status: optional3(connection_exports.Status).annotate({
+      description: "Experimental: may change without compatibility guarantees. A problem with the integration itself rather than one of its connections, such as a company identity it signs in through that nobody has signed in to yet."
+    })
+  }))
 }).annotate({ identifier: "Integration.Info" });
 var AttemptID = Schema_exports.String.pipe(Schema_exports.brand("Integration.AttemptID"), Schema_exports.annotate({ identifier: "Integration.AttemptID" }), statics((schema) => ({ create: () => schema.make("con_" + ascending()) })));
 var AttemptTime = Schema_exports.Struct({
@@ -81798,6 +81805,8 @@ var Attempt = class extends Schema_exports.Class("Integration.Attempt")({
   mode: Schema_exports.Literals(["auto", "code"]),
   /** An `auto` attempt also accepts the redirect URL pasted from the browser as its `code`. */
   paste: Schema_exports.optionalKey(Schema_exports.Literal(true)),
+  /** A note the provider wants shown while the user signs in, such as terms that apply. */
+  notice: Schema_exports.optionalKey(Schema_exports.String),
   time: AttemptTime
 }) {
 };
@@ -82018,7 +82027,7 @@ var Ref3 = Schema_exports.Struct({
 })));
 var Family = Schema_exports.String.pipe(Schema_exports.brand("Model.Family"));
 var Type = Schema_exports.Union([
-  Schema_exports.Literals(["chat", "decision", "image", "video", "realtime", "embedding", "transcription"]),
+  Schema_exports.Literals(["chat", "decision", "image", "video", "realtime", "embedding", "transcription", "speech"]),
   Schema_exports.String
 ]).annotate({ identifier: "Model.Type" });
 var Settings2 = Schema_exports.StructWithRest(
@@ -82055,6 +82064,14 @@ var Cost = Schema_exports.Struct({
     write: money_exports.USDPerMillionTokens
   })
 }).annotate({ identifier: "Model.Cost" });
+var RealtimeAuth = Schema_exports.Literals(["ephemeral", "none", "direct"]).annotate({
+  identifier: "Model.RealtimeAuth"
+});
+var Realtime = Schema_exports.Struct({
+  protocol: Schema_exports.String,
+  transports: Schema_exports.Array(Schema_exports.Literals(["webrtc", "websocket"])).pipe(optional3),
+  auth: RealtimeAuth.pipe(optional3)
+}).annotate({ identifier: "Model.Realtime" });
 var Variant = Schema_exports.Struct({
   id: VariantID,
   ...Overlays2,
@@ -82084,11 +82101,17 @@ var Info6 = Schema_exports.Struct({
   name: Schema_exports.String,
   compatibility: Compatibility.pipe(optional3),
   package: provider_exports.Package.pipe(optional3),
+  realtime: Realtime.pipe(optional3),
   ...Overlays2,
   capabilities: Capabilities,
   variants: Schema_exports.Array(Variant),
   /** Experimental: may change without compatibility guarantees. */
-  experimental: Schema_exports.Struct({ speed: Speed.pipe(optional3), promotion: Promotion.pipe(optional3) }).pipe(optional3),
+  experimental: Schema_exports.Struct({
+    speed: Speed.pipe(optional3),
+    promotion: Promotion.pipe(optional3),
+    /** The provider's default effort, when it names one of this model's variants. */
+    defaultVariant: VariantID.pipe(optional3)
+  }).pipe(optional3),
   time: Schema_exports.Struct({
     released: Schema_exports.Finite
   }),
@@ -82377,7 +82400,7 @@ var RemoteConfig = class extends Schema_exports.Class("Mcp.RemoteConfig")({
   headers: Schema_exports.Record(Schema_exports.String, Schema_exports.String).pipe(optional3),
   oauth: Schema_exports.Union([OAuthConfig, Schema_exports.Literal(false)]).pipe(optional3),
   identity: Schema_exports.String.pipe(optional3).annotate({
-    description: "ID of an entry in `identities` whose token is sent as `Authorization: Bearer <token>`, instead of the server's own OAuth. Requires the identities flag."
+    description: "ID of an entry in `identities` whose token is sent as `Authorization: Bearer <token>`, instead of the server's own OAuth."
   }),
   disabled: Schema_exports.Boolean.pipe(optional3),
   codemode: Schema_exports.Boolean.pipe(optional3).annotate({
@@ -83067,6 +83090,8 @@ var Assistant = Schema_exports.Struct({
   type: Schema_exports.tag("assistant"),
   agent: agent_exports.ID,
   model: model_exports.Ref,
+  /** The stored credential that served the step. Unset for an environment key or an identity token. */
+  credentialID: credential_exports.ID.pipe(optional3),
   /** Read by the session search index's SQL (`packages/core/src/session/search-index.ts`); a rename needs its `Version` bumped. */
   content: AssistantContent.pipe(Schema_exports.Array),
   snapshot: Schema_exports.Struct({
@@ -83108,6 +83133,8 @@ var CompactionCompleted = Schema_exports.Struct({
   status: Schema_exports.tag("completed"),
   reason: Schema_exports.Literals(["auto", "manual"]),
   model: model_exports.Ref.pipe(optional3),
+  /** The stored credential that served the compaction, as on {@link Assistant}. */
+  credentialID: credential_exports.ID.pipe(optional3),
   /** A provider compaction stores its replacement window in `native.messages`, replayed instead of `summary`. */
   native: Native.pipe(optional3),
   /** Read by the session search index's SQL (`packages/core/src/session/search-index.ts`); a rename needs its `Version` bumped. */
@@ -83626,6 +83653,7 @@ var Step;
       assistantMessageID: session_message_exports.ID,
       agent: agent_exports.ID,
       model: model_exports.Ref,
+      credentialID: session_message_exports.Assistant.fields.credentialID,
       snapshot: snapshot_exports.ID.pipe(optional3),
       /** Request dispatch time, before waiting for provider output. */
       started: NonNegativeInt
@@ -83868,6 +83896,7 @@ var Compaction4;
       ...Base2,
       reason: Compaction5.Started.data.fields.reason,
       model: session_message_exports.CompactionCompleted.fields.model,
+      credentialID: session_message_exports.CompactionCompleted.fields.credentialID,
       native: session_message_exports.CompactionCompleted.fields.native,
       text: Schema_exports.String,
       // Repeats the internal `session.usage.recorded` figures: that event never reaches clients, and it
@@ -136567,14 +136596,20 @@ async function deleteProcessedMessage(client, uid, log2) {
     return false;
   }
 }
-async function startImap(cfg, store, onMessage, signal, log2, clientFactory = (options2) => new import_imapflow.ImapFlow(options2)) {
+async function startImap(cfg, store, onMessage, signal, log2, clientFactory = (options2) => new import_imapflow.ImapFlow(options2), onDiagnostic = () => {
+}) {
   let failures = 0;
   while (!signal.aborted) {
     const client = clientFactory(imapOptions(cfg, cfg.imap.password));
+    let fetchSource = "";
+    let pushReceived = false;
     client.on("error", () => log2("IMAP connection error; reconnecting"));
     client.on("exists", () => {
-      if (client.idling) void client.noop().catch(() => {
-      });
+      if (client.idling) {
+        pushReceived = true;
+        void client.noop().catch(() => {
+        });
+      }
     });
     const abort = () => client.close();
     signal.addEventListener("abort", abort, { once: true });
@@ -136604,6 +136639,12 @@ async function startImap(cfg, store, onMessage, signal, log2, clientFactory = (o
             if (fetched?.source) {
               try {
                 const result3 = await onMessage(fetched.source);
+                if (fetchSource === "push" || fetchSource === "poll") {
+                  try {
+                    onDiagnostic({ source: fetchSource, uid: message.uid, result: result3 });
+                  } catch {
+                  }
+                }
                 if (result3 === "skip") {
                   store.set(key5, { validity, uid: message.uid });
                   log2(`Inbound message UID ${message.uid} was quarantined`);
@@ -136620,6 +136661,7 @@ async function startImap(cfg, store, onMessage, signal, log2, clientFactory = (o
           }
         }
         if (client.capabilities.has("IDLE")) {
+          pushReceived = false;
           const idle = client.idle();
           const wake = new AbortController();
           const stopWake = () => wake.abort();
@@ -136632,9 +136674,11 @@ async function startImap(cfg, store, onMessage, signal, log2, clientFactory = (o
             wake.abort();
             signal.removeEventListener("abort", stopWake);
           }
+          fetchSource = pushReceived ? "push" : "poll";
         } else {
           await sleep3(cfg.imap.pollIntervalMs, signal);
           if (!signal.aborted) await client.noop();
+          fetchSource = "poll";
         }
       }
     } catch (error3) {
@@ -137106,6 +137150,11 @@ function formatSessionDirectory(catalog, boundSessionID = "", emailDisabled = fa
 
 // src/bridge.js
 var hashId = (value3) => `msg_ac_${(0, import_node_crypto13.createHash)("sha256").update(String(value3)).digest("hex").slice(0, 32)}`;
+function responsePreview(value3, maxLength = 64) {
+  const clean3 = String(value3 ?? "").replace(/[\r\n\t\x00-\x1f\x7f]+/g, " ").replace(/\s+/g, " ").trim();
+  if (clean3.length <= maxLength) return clean3;
+  return `${clean3.slice(0, Math.max(0, maxLength - 1))}\u2026`;
+}
 async function safeProjectPath(root, candidate) {
   const target = import_node_path5.default.resolve(candidate);
   if (!root || target !== root && !target.startsWith(`${root}${import_node_path5.default.sep}`)) return "";
@@ -137365,6 +137414,29 @@ async function createBridge(ctx, cfg, options2 = {}) {
   const announcedDecisions = /* @__PURE__ */ new Set();
   const announcingQuestions = /* @__PURE__ */ new Set();
   let started = false;
+  let lastInboundSummary = "";
+  function formatInboundSummary(from, subject) {
+    const cleanFrom = String(from || "").trim().toLowerCase();
+    const cleanSubject = String(subject || "").replace(/[\r\n\t\x00-\x1f\x7f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 80);
+    return `${cleanFrom || "unknown"}${cleanSubject ? ` \xB7 ${cleanSubject}` : ""}`;
+  }
+  function rawInboundSummary(raw) {
+    try {
+      const headers = parseRawHeaders(raw);
+      return formatInboundSummary(emailFromHeader(headers.get("from")), headers.get("subject"));
+    } catch {
+      return formatInboundSummary("", "");
+    }
+  }
+  function recordMailDiagnostic(event) {
+    if (!event || event.source !== "push" && event.source !== "poll") return;
+    const outcome = event.result === "skip" ? "quarantined" : event.result === false ? "retry" : "handled";
+    const summary = lastInboundSummary ? ` \xB7 ${lastInboundSummary}` : "";
+    const text = `UID ${event.uid} \xB7 ${outcome}${summary} \xB7 ${(/* @__PURE__ */ new Date()).toISOString()}`;
+    const key5 = event.source === "push" ? "lastPushMessage" : "lastManualFetchMessage";
+    state.data.meta[key5] = text.slice(0, 500);
+    void state.save().catch((error3) => log2(`Failed to save mail diagnostic: ${error3.message}`));
+  }
   const allowed = (from) => {
     if (cfg.pinned.contact) return from === cfg.pinned.contact;
     if (from === cfg.address) return false;
@@ -137648,7 +137720,10 @@ async function createBridge(ctx, cfg, options2 = {}) {
       nextReplyRetryAt: retryTimes.length ? Math.min(...retryTimes) : 0,
       openQuestions,
       stalledAnswers,
-      lastQuestionWarning: String(state.data.meta.lastQuestionWarning || "")
+      lastQuestionWarning: String(state.data.meta.lastQuestionWarning || ""),
+      lastPushMessage: String(state.data.meta.lastPushMessage || ""),
+      lastManualFetchMessage: String(state.data.meta.lastManualFetchMessage || ""),
+      lastResponsePreview: String(state.data.meta.lastResponsePreview || "")
     };
   }
   async function sessionFor(from) {
@@ -138362,6 +138437,17 @@ ${chunk}`
     const encrypted = protectedBody.contentType.includes("encrypted");
     if (retired || controller.signal.aborted || leaseAttempted && !leaseHeld) {
       throw new Error("Bridge is stopping");
+    }
+    const preview = responsePreview(
+      String(text || "") || (attachments.length ? `[${attachments.length} attachment(s)]` : "")
+    );
+    if (preview && state.data.meta.lastResponsePreview !== preview) {
+      state.data.meta.lastResponsePreview = preview;
+      try {
+        await state.save();
+      } catch (error3) {
+        log2(`Could not save response preview: ${error3.message}`);
+      }
     }
     let queued = false;
     try {
@@ -139152,6 +139238,7 @@ Further replies in this subject stay in this session.`;
   async function processIncoming(raw) {
     if (leaseAttempted && !leaseHeld) return false;
     if (retired || controller.signal.aborted) return true;
+    lastInboundSummary = rawInboundSummary(raw);
     let message;
     let promptAccepted = false;
     const done3 = async (value3 = true) => {
@@ -139183,6 +139270,7 @@ Further replies in this subject stay in this session.`;
         return done3();
       }
       const from = String(message.from || "").toLowerCase();
+      lastInboundSummary = formatInboundSummary(from, message.subject);
       if (!from || !allowed(from)) {
         log2(`Ignoring message from ${from || "unknown"}`);
         return done3();
@@ -139534,7 +139622,15 @@ ${command.rest}`;
     log2(`Listening for Autocrypt mail at ${cfg.address} (${cfg.imap.mailbox})`);
     startEvents();
     startOutbox();
-    imapTask = track2(imapLoop(cfg, store, handle, controller.signal, log2));
+    imapTask = track2(imapLoop(
+      cfg,
+      store,
+      handle,
+      controller.signal,
+      log2,
+      void 0,
+      recordMailDiagnostic
+    ));
     Promise.resolve(imapTask).catch((error3) => {
       if (!controller.signal.aborted) log2(`Mail loop stopped: ${error3.message}`);
     });
@@ -140023,7 +140119,10 @@ var statusOutput = {
     nextReplyRetryAt: { type: "number" },
     openQuestions: { type: "number" },
     stalledAnswers: { type: "number" },
-    lastQuestionWarning: { type: "string" }
+    lastQuestionWarning: { type: "string" },
+    lastPushMessage: { type: "string" },
+    lastManualFetchMessage: { type: "string" },
+    lastResponsePreview: { type: "string" }
   },
   additionalProperties: false
 };
@@ -140232,7 +140331,7 @@ var BridgeRpc = rpc_exports.define({
 });
 
 // src/index.js
-var PLUGIN_VERSION = "0.5.40";
+var PLUGIN_VERSION = "0.5.41";
 var STORAGE_KEY = "autocrypt.settings";
 var RUNTIME_KEY = Symbol.for("opencode-autocrypt-bridge.runtime");
 function explicitSecret(input, key5) {
@@ -140311,6 +140410,9 @@ async function setupInstance(ctx, slot) {
     openQuestions: 0,
     stalledAnswers: 0,
     lastQuestionWarning: "",
+    lastPushMessage: "",
+    lastManualFetchMessage: "",
+    lastResponsePreview: "",
     ...status,
     configured: Boolean(current?.cfg)
   });

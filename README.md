@@ -1,6 +1,6 @@
 # opencode-autocrypt-bridge
 
-An OpenCode **V2** plugin that drives OpenCode from a standard OpenPGP-capable email client over IMAP + SMTP. It ships a server plugin, an RPC contract, and an experimental OpenCode Desktop settings page.
+An OpenCode **V2** plugin that drives OpenCode from a standard OpenPGP-capable email client over IMAP + SMTP. It ships a server plugin, an RPC contract, and an OpenCode Desktop settings page delivered as a Psychoscript GUI plugin (`gui/`).
 
 Design rules:
 
@@ -12,6 +12,7 @@ Design rules:
 - **No website calls:** the plugin never fetches the domain in an invite URL. All traffic is IMAP/SMTP to the configured mail host.
 - **Session-aware email:** every outbound subject carries `[session:ses_…]`. Delta Chat keeps that subject on replies, so the bridge returns to the same OpenCode session even across projects. Threading headers and explicit email commands are also supported.
 - **Guided setup:** the GUI starts with a numbered instruction, verifies IMAP/SMTP login separately, locks every other control until those exact mail values pass the test, and shows cancelable SecureJoin wire progress. Editing any mail field invalidates the test and re-locks setup.
+- **Mail diagnostics:** the status view and settings page show the last IDLE push message, the last manual interval-fetch message, and about the first 64 characters of the last response.
 - **Optional mailbox cleanup:** with **Delete mail after processing** enabled, the bridge expunges each message from IMAP only after handling it successfully. Failures and oversized messages stay in the mailbox.
 - **No remote shell:** encrypted email can answer OpenCode permission requests, answer native multiple-choice question forms, read session output, send project files, and subscribe to session notices. It never exposes arbitrary shell execution.
 - **Ported transport:** IMAP IDLE/checkpoint and SMTP sending patterns are adapted from the MIT-licensed [`opencode-email-sync`](https://github.com/Sponn/opencode-email-sync).
@@ -31,7 +32,7 @@ npm install
 npm run build
 ```
 
-`npm run build` compiles `src/gui.tsx` into `dist/gui-experimental.cjs` and bundles the server entry into `dist/index.cjs`. OpenCode Desktop's local-plugin loader cannot resolve bare npm imports, so both bundles are required.
+`npm run build` bundles only the server entry into `dist/index.cjs`. The Desktop GUI is not built: OpenCode Desktop loads `gui/` directly as a Psychoscript plugin folder using `gui/plugin.toml` (entry `gui/init.js`, plus the local CommonJS module `gui/helpers.js`). The package exports `./gui-experimental` as `./gui/plugin.toml` and publishes `gui` through `files`. Keep every GUI file under 2 MiB and ES2021-compatible; there is no legacy `dist/gui-experimental.cjs` bundle.
 
 ### 2. Register it in global OpenCode config
 
@@ -50,15 +51,21 @@ OpenCode Desktop loads GUI plugins from the **global** `~/.config/opencode/openc
 
 That is the whole one-time registration. Open **Settings → Autocrypt Bridge** and fill everything there; the plugin loads even before any settings exist and stays `unconfigured` until the required fields are valid. If you prefer, the same fields can be prefilled in the `options` object or with `AC_*` environment variables; GUI-saved values override both.
 
+On first run, Desktop asks you to enable the plugin and lists its source and requested capability. The GUI requests `server-write` because `Server.RpcAsync` on OpenCode/Rune 2.6.3 is gated by it; the manifest targets Psychoscript contract `1.21`. Approval is tied to the SHA-256 hash of the plugin files, so editing or redeploying those files can trigger the prompt again. Confirm the GUI switch is on under **Settings → Extensions → Plugins**.
+
 Use absolute paths. Ports **993 (IMAP)** and **465 (SMTP submission)** are implicit TLS, so set `imapSecurity`/`smtpSecurity` to `tls`. Use `starttls` only with servers that offer STARTTLS on ports such as 143/587.
 
 ### 3. Start OpenCode Desktop
 
-OpenCode Desktop loads the plugin and **Settings → Autocrypt Bridge** appears. Config edits reload live; use `/reload` if you want to force a refresh. If the page is missing:
+OpenCode Desktop loads the plugin and **Settings → Autocrypt Bridge** appears. Config edits reload live; the GUI can be reloaded from **Settings → Extensions → Plugins** (or desktop `--plugin-hot`). If the page is missing:
 
-- confirm `dist/gui-experimental.cjs` and `dist/index.cjs` exist (`npm run build`);
+- confirm `gui/plugin.toml`, `gui/init.js`, `gui/helpers.js` and `dist/index.cjs` exist (`npm run build` rebuilds only the server bundle);
+- confirm the package's `./gui-experimental` export points to `./gui/plugin.toml` and `gui/` is included in the published files;
 - confirm the plugin is registered in the global config, not only a project config;
-- check **Settings → Extensions → Plugins** to ensure the plugin GUI is enabled.
+- check **Settings → Extensions → Plugins** to ensure the plugin GUI is enabled and has no approval or manifest error;
+- run `opencode-desktop --plugin-index` to see where each plugin loads from, its state, and its contributions. Legacy `dist/gui-experimental.cjs` bundles are ignored by current Desktop/Rune.
+
+When upgrading from a version that still shipped `dist/gui-experimental.cjs`, restart the OpenCode server once after replacing the files: a running server can cache the old package `exports` and keep logging an invalid `./gui-experimental` target until it re-reads `package.json`.
 
 ## Establish the pinned contact
 
@@ -175,7 +182,7 @@ OPENPGP4FPR:FPR#v=3&s=AUTHCODE&a=you%40example.org&n=Bot+contact
 - manual SecureJoin parameters: `s=` auth code, `n=` name, `v=` version, `r=` relays and legacy `i=`/`j=`, plus **Start SecureJoin**; **Send Autocrypt request** and reject plaintext inbound mail in Autocrypt mode (outbound replies stay encrypted when the pinned key is known);
 - generated/imported OpenPGP identity and mutual-encryption preference;
 - TLS verification and IMAP poll interval;
-- live status via RPC events: configured/unconfigured state, remote mode, learned fingerprint, established state (key known), SecureJoin verification, SecureJoin status, queued reply count, quarantined inbound count and warning, bound session, last error;
+- live status via RPC events and background polling: configured/unconfigured state, remote mode, learned fingerprint, established state (key known), SecureJoin verification/status, queued reply count, quarantined inbound count and warning, open questions, unconfirmed question answers and last question warning, bound session, last read receipt, last error, **Last push message**, **Last manual interval fetch message**, and **Last response** (a roughly 64-character preview);
 - **Email session**: list open projects/sessions and switch the email thread to a session by title, or choose **None** to disable the bridge; the switch is announced as a new email thread. Session-screen command and location-menu item switch to the current session, and a command-palette action disables it;
 - **Remote controls**: independent gates for permission decisions, high-risk email approval, questions, session output, terminal tail, project file sending, watch subscriptions, read receipts, and progressive replies with an adjustable interval;
 - **Delete mail after processing** (off by default), **Rescan inbox**, **Reset contact**, and **Save & restart**.
@@ -240,15 +247,15 @@ All fields can be set in the GUI, in the `options` object, or with environment v
 ## Development
 
 ```sh
-npm test          # helpers, config, crypto, Autocrypt and SecureJoin flows
-npm run build     # rebuild dist/gui-experimental.cjs and dist/index.cjs
+npm test          # server flows, diagnostics, GUI helper parity and manifest checks
+npm run build     # rebuild dist/index.cjs (server bundle only; GUI loads from gui/)
 ```
 
 The IMAP/SMTP checkpoint logic is ported from `opencode-email-sync` (MIT); see [LICENSE](LICENSE).
 
 ## Limitations
 
-- The GUI plugin API is experimental and tied to the pinned `@opencode/plugin` version.
+- The Psychoscript GUI plugin API is experimental and tied to the pinned `@opencode/plugin` 2.6.3 / contract `1.21`. The GUI declares `server-write` because `Server.RpcAsync` requires it on that host; no legacy Electron `.cjs` GUI bundle is used.
 - In Autocrypt mode this is Autocrypt Level 1: opportunistic encryption gated by a pinned fingerprint, not a verified-chat protocol. A plaintext Autocrypt message cannot authenticate the `From:` address, so use `AC_REQUIRE_ENCRYPTED=true` or SecureJoin mode if that matters. SecureJoin mode performs a verified handshake for the pinned contact and rejects plaintext afterwards.
 - Inbound header values are flattened before they reach outbound headers, prompts or the filesystem; attachments are written with exclusive-create so pre-placed symlinks cannot redirect writes.
 - OpenPGP/MIME exposes `To`, `Subject`, and `Date` on the outside; there is no header protection.

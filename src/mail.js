@@ -95,12 +95,30 @@ export async function deleteProcessedMessage(client, uid, log) {
 }
 
 /** Ported from opencode-email-sync: IDLE with a periodic reconciliation wake-up. */
-export async function startImap(cfg, store, onMessage, signal, log, clientFactory = (options) => new ImapFlow(options)) {
+export async function startImap(
+  cfg,
+  store,
+  onMessage,
+  signal,
+  log,
+  clientFactory = (options) => new ImapFlow(options),
+  onDiagnostic = () => {},
+) {
   let failures = 0
   while (!signal.aborted) {
     const client = clientFactory(imapOptions(cfg, cfg.imap.password))
+    // "push" is set only when the server announced new mail during IDLE;
+    // every other reconciliation wake-up (IDLE timeout, no-IDLE fallback) is
+    // an interval poll. Startup and reconnect fetches are unlabelled.
+    let fetchSource = ''
+    let pushReceived = false
     client.on('error', () => log('IMAP connection error; reconnecting'))
-    client.on('exists', () => { if (client.idling) void client.noop().catch(() => {}) })
+    client.on('exists', () => {
+      if (client.idling) {
+        pushReceived = true
+        void client.noop().catch(() => {})
+      }
+    })
     const abort = () => client.close()
     signal.addEventListener('abort', abort, { once: true })
     try {
@@ -132,6 +150,11 @@ export async function startImap(cfg, store, onMessage, signal, log, clientFactor
                 // `'skip'` means quarantine: advance the checkpoint but leave
                 // the mail in the mailbox for a later rescan, with no deletion.
                 const result = await onMessage(fetched.source)
+                if (fetchSource === 'push' || fetchSource === 'poll') {
+                  try {
+                    onDiagnostic({ source: fetchSource, uid: message.uid, result })
+                  } catch {}
+                }
                 if (result === 'skip') {
                   store.set(key, { validity, uid: message.uid })
                   log(`Inbound message UID ${message.uid} was quarantined`)
@@ -148,6 +171,7 @@ export async function startImap(cfg, store, onMessage, signal, log, clientFactor
           }
         }
         if (client.capabilities.has('IDLE')) {
+          pushReceived = false
           const idle = client.idle()
           const wake = new AbortController()
           const stopWake = () => wake.abort()
@@ -160,9 +184,11 @@ export async function startImap(cfg, store, onMessage, signal, log, clientFactor
             wake.abort()
             signal.removeEventListener('abort', stopWake)
           }
+          fetchSource = pushReceived ? 'push' : 'poll'
         } else {
           await sleep(cfg.imap.pollIntervalMs, signal)
           if (!signal.aborted) await client.noop()
+          fetchSource = 'poll'
         }
       }
     } catch (error) {

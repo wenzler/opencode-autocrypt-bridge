@@ -69,6 +69,9 @@ test('plugin loads unconfigured so all settings can be entered in the UI', async
   assert.equal(status.configured, false)
   assert.equal(status.running, false)
   assert.equal(status.handshake, 'unconfigured')
+  assert.equal(status.lastPushMessage, '')
+  assert.equal(status.lastManualFetchMessage, '')
+  assert.equal(status.lastResponsePreview, '')
   assert.match(status.lastError, /pinnedContact is required/)
 
   await assert.rejects(() => handlers.startHandshake({}), /not configured/)

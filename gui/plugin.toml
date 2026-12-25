@@ -1,0 +1,8 @@
+#:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
+id = "autocrypt-bridge"
+name = "Autocrypt Bridge"
+version = "0.5.41"
+contract = "1.21"
+entry = "init.js"
+description = "Configure the IMAP/SMTP Autocrypt bridge and its Desktop settings."
+capabilities = ["server-write"]

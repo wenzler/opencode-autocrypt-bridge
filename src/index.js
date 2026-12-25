@@ -6,7 +6,7 @@ import { BridgeRpc } from './rpc.js'
 import { formatSessionDirectory } from './session.js'
 import { applySettingValues, settingsView, storedSettings } from './settings.js'
 
-const PLUGIN_VERSION = '0.5.40'
+const PLUGIN_VERSION = '0.5.41'
 const STORAGE_KEY = 'autocrypt.settings'
 const RUNTIME_KEY = Symbol.for('opencode-autocrypt-bridge.runtime')
 
@@ -106,6 +106,9 @@ async function setupInstance(ctx, slot) {
     openQuestions: 0,
     stalledAnswers: 0,
     lastQuestionWarning: '',
+    lastPushMessage: '',
+    lastManualFetchMessage: '',
+    lastResponsePreview: '',
     ...status,
     configured: Boolean(current?.cfg),
   })

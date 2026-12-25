@@ -54,6 +54,16 @@ import {
 
 const hashId = (value) => `msg_ac_${createHash('sha256').update(String(value)).digest('hex').slice(0, 32)}`
 
+/** Compact one-line preview for status diagnostics (about 64 characters). */
+export function responsePreview(value, maxLength = 64) {
+  const clean = String(value ?? '')
+    .replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (clean.length <= maxLength) return clean
+  return `${clean.slice(0, Math.max(0, maxLength - 1))}…`
+}
+
 /** Resolve a project path lexically and through symlinks before reading it. */
 async function safeProjectPath(root, candidate) {
   const target = path.resolve(candidate)
@@ -362,6 +372,38 @@ export async function createBridge(ctx, cfg, options = {}) {
   const announcedDecisions = new Set()
   const announcingQuestions = new Set()
   let started = false
+  let lastInboundSummary = ''
+
+  function formatInboundSummary(from, subject) {
+    const cleanFrom = String(from || '').trim().toLowerCase()
+    const cleanSubject = String(subject || '')
+      .replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 80)
+    return `${cleanFrom || 'unknown'}${cleanSubject ? ` · ${cleanSubject}` : ''}`
+  }
+
+  function rawInboundSummary(raw) {
+    try {
+      const headers = parseRawHeaders(raw)
+      return formatInboundSummary(emailFromHeader(headers.get('from')), headers.get('subject'))
+    } catch {
+      return formatInboundSummary('', '')
+    }
+  }
+
+  function recordMailDiagnostic(event) {
+    if (!event || (event.source !== 'push' && event.source !== 'poll')) return
+    const outcome = event.result === 'skip'
+      ? 'quarantined'
+      : (event.result === false ? 'retry' : 'handled')
+    const summary = lastInboundSummary ? ` · ${lastInboundSummary}` : ''
+    const text = `UID ${event.uid} · ${outcome}${summary} · ${new Date().toISOString()}`
+    const key = event.source === 'push' ? 'lastPushMessage' : 'lastManualFetchMessage'
+    state.data.meta[key] = text.slice(0, 500)
+    void state.save().catch((error) => log(`Failed to save mail diagnostic: ${error.message}`))
+  }
 
   const allowed = (from) => {
     // The pin is the hard gate and takes precedence over the self-address guard.
@@ -689,6 +731,9 @@ export async function createBridge(ctx, cfg, options = {}) {
       openQuestions,
       stalledAnswers,
       lastQuestionWarning: String(state.data.meta.lastQuestionWarning || ''),
+      lastPushMessage: String(state.data.meta.lastPushMessage || ''),
+      lastManualFetchMessage: String(state.data.meta.lastManualFetchMessage || ''),
+      lastResponsePreview: String(state.data.meta.lastResponsePreview || ''),
     }
   }
 
@@ -1480,6 +1525,17 @@ export async function createBridge(ctx, cfg, options = {}) {
     const encrypted = protectedBody.contentType.includes('encrypted')
     if (retired || controller.signal.aborted || (leaseAttempted && !leaseHeld)) {
       throw new Error('Bridge is stopping')
+    }
+    const preview = responsePreview(
+      String(text || '') || (attachments.length ? `[${attachments.length} attachment(s)]` : ''),
+    )
+    if (preview && state.data.meta.lastResponsePreview !== preview) {
+      state.data.meta.lastResponsePreview = preview
+      try {
+        await state.save()
+      } catch (error) {
+        log(`Could not save response preview: ${error.message}`)
+      }
     }
     let queued = false
     try {
@@ -2322,6 +2378,7 @@ export async function createBridge(ctx, cfg, options = {}) {
   async function processIncoming(raw) {
     if (leaseAttempted && !leaseHeld) return false
     if (retired || controller.signal.aborted) return true
+    lastInboundSummary = rawInboundSummary(raw)
     let message
     let promptAccepted = false
     // A completed message clears its retry/quarantine record. Failures keep it
@@ -2357,6 +2414,7 @@ export async function createBridge(ctx, cfg, options = {}) {
         return done()
       }
       const from = String(message.from || '').toLowerCase()
+      lastInboundSummary = formatInboundSummary(from, message.subject)
       if (!from || !allowed(from)) {
         log(`Ignoring message from ${from || 'unknown'}`)
         return done()
@@ -2754,7 +2812,15 @@ export async function createBridge(ctx, cfg, options = {}) {
     log(`Listening for Autocrypt mail at ${cfg.address} (${cfg.imap.mailbox})`)
     startEvents()
     startOutbox()
-    imapTask = track(imapLoop(cfg, store, handle, controller.signal, log))
+    imapTask = track(imapLoop(
+      cfg,
+      store,
+      handle,
+      controller.signal,
+      log,
+      undefined,
+      recordMailDiagnostic,
+    ))
     Promise.resolve(imapTask).catch((error) => {
       if (!controller.signal.aborted) log(`Mail loop stopped: ${error.message}`)
     })

@@ -65,6 +65,9 @@ const statusOutput = {
     openQuestions: { type: 'number' },
     stalledAnswers: { type: 'number' },
     lastQuestionWarning: { type: 'string' },
+    lastPushMessage: { type: 'string' },
+    lastManualFetchMessage: { type: 'string' },
+    lastResponsePreview: { type: 'string' },
   },
   additionalProperties: false,
 }
