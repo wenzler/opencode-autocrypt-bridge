@@ -75,6 +75,26 @@ export async function validatePublicKey(keyB64, expectedFingerprint) {
   return fingerprint
 }
 
+/**
+ * Validate a refreshed encoding of an already pinned peer key.
+ *
+ * Autocrypt clients may refresh self-signatures or add valid subkeys without
+ * changing the primary fingerprint. Accept that only when the primary
+ * fingerprint still matches the pin and all self-signatures/bindings verify.
+ */
+export async function validatePeerKeyUpdate(keydata, expectedFingerprint) {
+  const key = await readPeerKey(keydata)
+  if (key.isPrivate()) throw new Error('Updated peer key must be a public key, not a private key')
+  const fingerprint = key.getFingerprint().toUpperCase()
+  const expected = String(expectedFingerprint || '').toUpperCase()
+  if (!expected || fingerprint !== expected) {
+    throw new Error(`Updated peer key fingerprint ${fingerprint} does not match pinned fingerprint ${expected || '(missing)'}`)
+  }
+  await key.verifyPrimaryKey()
+  for (const subkey of key.getSubkeys()) await subkey.verify()
+  return fingerprint
+}
+
 export async function encryptMime(bytes, identity, peerKeys) {
   const keys = [await readPeerKey(identity.publicB64)]
   for (const keydata of peerKeys) {

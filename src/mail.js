@@ -6,7 +6,7 @@ import { isIP } from 'node:net'
 import { ImapFlow } from 'imapflow'
 import { simpleParser } from 'mailparser'
 import nodemailer from 'nodemailer'
-import { decryptMessage, keyFingerprint } from './crypto.js'
+import { decryptMessage, keyFingerprint, validatePeerKeyUpdate } from './crypto.js'
 import { parseAutocryptHeader } from './headers.js'
 import { extractArmored, headerValues, isEncrypted, parseDispositionNotification, parseRawHeaders, safeFilename, safeHeaderValue } from './mime.js'
 
@@ -570,7 +570,11 @@ export async function parseIncoming(raw, cfg, identity, log, pinned = cfg.pinned
       throw new Error('Autocrypt key does not match the configured pinned contact key')
     }
     if (knownKeyB64 && autocryptKey && autocryptKey !== knownKeyB64) {
-      throw new Error('Autocrypt key changed from the already learned pinned contact key')
+      try {
+        await validatePeerKeyUpdate(autocryptKey, pinned.fingerprint)
+      } catch (error) {
+        throw new Error(`Autocrypt key changed from the already learned pinned contact key: ${error.message}`)
+      }
     }
     if (encrypted && !signatureVerified) {
       throw new Error('encrypted message is not signed by the pinned contact key')

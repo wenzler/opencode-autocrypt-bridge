@@ -1490,6 +1490,7 @@ export async function createBridge(ctx, cfg, options = {}) {
     }
     const existing = state.data.peers[from]
     const learned = !existing || existing.keydata !== autocrypt.keydata
+    const refreshed = Boolean(existing && existing.keydata !== autocrypt.keydata)
     if (learned) {
       state.data.peers[from] = {
         keydata: autocrypt.keydata,
@@ -1498,8 +1499,8 @@ export async function createBridge(ctx, cfg, options = {}) {
         autocrypt: true,
       }
       await state.save()
-      debug('trust', 'learn-peer', `from=${from} learned=true preferEncrypt=${Boolean(autocrypt.preferEncrypt)}`)
-      log(`Learned Autocrypt key for ${from} (${autocrypt.preferEncrypt ? 'mutual' : 'nopreference'})`)
+      debug('trust', 'learn-peer', `from=${from} learned=true refreshed=${refreshed} preferEncrypt=${Boolean(autocrypt.preferEncrypt)}`)
+      log(`${refreshed ? 'Refreshed' : 'Learned'} Autocrypt key for ${from} (${autocrypt.preferEncrypt ? 'mutual' : 'nopreference'})`)
     } else {
       debug('trust', 'learn-peer', `from=${from} learned=false key-unchanged`)
     }

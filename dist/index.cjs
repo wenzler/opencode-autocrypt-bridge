@@ -110658,6 +110658,18 @@ async function validatePublicKey(keyB64, expectedFingerprint) {
   }
   return fingerprint;
 }
+async function validatePeerKeyUpdate(keydata, expectedFingerprint) {
+  const key5 = await readPeerKey(keydata);
+  if (key5.isPrivate()) throw new Error("Updated peer key must be a public key, not a private key");
+  const fingerprint = key5.getFingerprint().toUpperCase();
+  const expected = String(expectedFingerprint || "").toUpperCase();
+  if (!expected || fingerprint !== expected) {
+    throw new Error(`Updated peer key fingerprint ${fingerprint} does not match pinned fingerprint ${expected || "(missing)"}`);
+  }
+  await key5.verifyPrimaryKey();
+  for (const subkey of key5.getSubkeys()) await subkey.verify();
+  return fingerprint;
+}
 async function encryptMime(bytes2, identity2, peerKeys) {
   const keys4 = [await readPeerKey(identity2.publicB64)];
   for (const keydata of peerKeys) {
@@ -137030,7 +137042,11 @@ async function parseIncoming(raw, cfg, identity2, log2, pinned = cfg.pinned || {
       throw new Error("Autocrypt key does not match the configured pinned contact key");
     }
     if (knownKeyB64 && autocryptKey && autocryptKey !== knownKeyB64) {
-      throw new Error("Autocrypt key changed from the already learned pinned contact key");
+      try {
+        await validatePeerKeyUpdate(autocryptKey, pinned.fingerprint);
+      } catch (error3) {
+        throw new Error(`Autocrypt key changed from the already learned pinned contact key: ${error3.message}`);
+      }
     }
     if (encrypted && !signatureVerified) {
       throw new Error("encrypted message is not signed by the pinned contact key");
@@ -138464,6 +138480,7 @@ ${chunk}`,
     }
     const existing = state.data.peers[from];
     const learned = !existing || existing.keydata !== autocrypt.keydata;
+    const refreshed = Boolean(existing && existing.keydata !== autocrypt.keydata);
     if (learned) {
       state.data.peers[from] = {
         keydata: autocrypt.keydata,
@@ -138472,8 +138489,8 @@ ${chunk}`,
         autocrypt: true
       };
       await state.save();
-      debug("trust", "learn-peer", `from=${from} learned=true preferEncrypt=${Boolean(autocrypt.preferEncrypt)}`);
-      log2(`Learned Autocrypt key for ${from} (${autocrypt.preferEncrypt ? "mutual" : "nopreference"})`);
+      debug("trust", "learn-peer", `from=${from} learned=true refreshed=${refreshed} preferEncrypt=${Boolean(autocrypt.preferEncrypt)}`);
+      log2(`${refreshed ? "Refreshed" : "Learned"} Autocrypt key for ${from} (${autocrypt.preferEncrypt ? "mutual" : "nopreference"})`);
     } else {
       debug("trust", "learn-peer", `from=${from} learned=false key-unchanged`);
     }
@@ -141059,7 +141076,7 @@ var BridgeRpc = rpc_exports.define({
 });
 
 // src/index.js
-var PLUGIN_VERSION = "0.5.42";
+var PLUGIN_VERSION = "0.5.43";
 var STORAGE_KEY = "autocrypt.settings";
 var RUNTIME_KEY = Symbol.for("opencode-autocrypt-bridge.runtime");
 function explicitSecret(input, key5) {
