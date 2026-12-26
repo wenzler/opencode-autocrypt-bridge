@@ -50,6 +50,7 @@ export const SETTING_SPECS = {
   emailReadReceipts: spec('boolean', true),
   emailProgress: spec('boolean', true),
   emailProgressIntervalMs: spec('number', 20_000),
+  debugMode: spec('boolean', false),
 }
 
 export const SETTING_KEYS = Object.keys(SETTING_SPECS)

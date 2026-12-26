@@ -68,6 +68,62 @@ const statusOutput = {
     lastPushMessage: { type: 'string' },
     lastManualFetchMessage: { type: 'string' },
     lastResponsePreview: { type: 'string' },
+    debugMode: { type: 'boolean' },
+  },
+  additionalProperties: false,
+}
+
+const debugEntrySchema = {
+  type: 'object',
+  properties: {
+    seq: { type: 'number' },
+    at: { type: 'string' },
+    area: { type: 'string' },
+    event: { type: 'string' },
+    detail: { type: 'string' },
+  },
+  additionalProperties: false,
+}
+
+const debugSelfTestSchema = {
+  type: 'object',
+  properties: {
+    id: { type: 'string' },
+    mode: { type: 'string' },
+    state: { type: 'string' },
+    sessionID: { type: 'string' },
+    startedAt: { type: 'number' },
+    updatedAt: { type: 'number' },
+    roundTripMs: { type: 'number' },
+    outputs: { type: 'number' },
+    lastError: { type: 'string' },
+  },
+  additionalProperties: false,
+}
+
+const debugOutput = {
+  type: 'object',
+  properties: {
+    enabled: { type: 'boolean' },
+    entries: { type: 'array', items: debugEntrySchema },
+    next: { type: 'number' },
+    selfTest: {
+      anyOf: [
+        { type: 'null' },
+        debugSelfTestSchema,
+      ],
+    },
+  },
+  additionalProperties: false,
+}
+
+const selfTestOutput = {
+  type: 'object',
+  properties: {
+    started: { type: 'boolean' },
+    mode: { type: 'string' },
+    probeID: { type: 'string' },
+    sessionID: { type: 'string' },
   },
   additionalProperties: false,
 }
@@ -269,6 +325,33 @@ export const BridgeRpc = Rpc.define({
         additionalProperties: false,
       },
       output: ackOutput,
+    },
+    getDebugLog: {
+      input: {
+        type: 'object',
+        properties: {
+          after: { type: 'number' },
+          limit: { type: 'number' },
+        },
+        additionalProperties: false,
+      },
+      output: debugOutput,
+    },
+    clearDebugLog: {
+      input: emptyInput,
+      output: ackOutput,
+    },
+    runSelfTest: {
+      input: {
+        type: 'object',
+        properties: {
+          mode: { type: 'string', enum: ['echo', 'session'] },
+          sessionID: { type: 'string' },
+          text: { type: 'string' },
+        },
+        additionalProperties: false,
+      },
+      output: selfTestOutput,
     },
   },
   events: {

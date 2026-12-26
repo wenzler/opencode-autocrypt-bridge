@@ -13,6 +13,7 @@ Design rules:
 - **Session-aware email:** every outbound subject carries `[session:ses_…]`. Delta Chat keeps that subject on replies, so the bridge returns to the same OpenCode session even across projects. Threading headers and explicit email commands are also supported.
 - **Guided setup:** the GUI starts with a numbered instruction, verifies IMAP/SMTP login separately, locks every other control until those exact mail values pass the test, and shows cancelable SecureJoin wire progress. Editing any mail field invalidates the test and re-locks setup.
 - **Mail diagnostics:** the status view and settings page show the last IDLE push message, the last manual interval-fetch message, and about the first 64 characters of the last response.
+- **Debug mode:** an opt-in local trace records a bounded, secret-redacted view of IMAP, routing, session events, progressive output, outbound mail and receipts. Loopback self-tests use one-time nonces to exercise the full mail path through the bridge's own account without weakening the pinned-contact gate or normal mail handling.
 - **Optional mailbox cleanup:** with **Delete mail after processing** enabled, the bridge expunges each message from IMAP only after handling it successfully. Failures and oversized messages stay in the mailbox.
 - **No remote shell:** encrypted email can answer OpenCode permission requests, answer native multiple-choice question forms, read session output, send project files, and subscribe to session notices. It never exposes arbitrary shell execution.
 - **Ported transport:** IMAP IDLE/checkpoint and SMTP sending patterns are adapted from the MIT-licensed [`opencode-email-sync`](https://github.com/Sponn/opencode-email-sync).
@@ -99,7 +100,7 @@ The auth code is stored locally and hidden in the GUI. It is never sent outside 
 
 Use **Send Autocrypt request** to trigger the hello again, and optionally enable **Reject plaintext inbound mail** after the key is known. **Reset contact** removes the learned key and returns the bridge to `idle`. Changing the pinned contact/fingerprint, remote mode or SecureJoin auth code also resets learned trust and queued mail automatically; re-establish the contact before expecting encrypted replies.
 
-Every outbound message includes `Chat-Version: 1.0`. This is only a display-compatibility marker: chat clients that filter ordinary email would otherwise hide handshake mail and replies. It does not enable any invite or handshake protocol.
+Every outbound message includes `Chat-Version: 1.0`. This is only a display-compatibility marker: chat clients that filter ordinary email would otherwise hide handshake mail and replies. It does not enable any invite or handshake protocol. Encrypted outbound mail also repeats `From`, `To`, `Subject`, `Date`, `Message-ID`, thread headers, `Chat-Version`, receipt requests and `X-OpenCode-*` notices inside the encrypted MIME entity (with `protected-headers="v1"; hp="cipher"`), so Delta Chat routes and confirms messages from authenticated inner headers while ordinary mail clients still see the outer compatibility headers.
 
 ## Session routing
 
@@ -152,7 +153,7 @@ OpenCode's native question tool appears as a `form.created` event with `metadata
 
 Read receipts follow **RFC 8098** (the current MDN standard, obsoleting RFC 3798) with Delta Chat's `Chat-Disposition-Notification-To` extension alongside the standard `Disposition-Notification-To` header. Every outbound mail asks the pinned contact for a receipt; every inbound request gets one encrypted `multipart/report` MDN with `Final-Recipient`, `Original-Message-ID`, `Disposition`, `Reporting-UA` and a null SMTP envelope sender. Incoming receipts are recorded in bridge state and shown as **Last read receipt** in GUI status; they never generate another chat message. Receipts can be turned off in **Remote controls**. Ordinary RFC 8098 mail clients are supported; plaintext receipts from non-pinned senders are still rejected by the hard gate.
 
-If a session is busy, the next prompt is queued with OpenCode's `delivery: "queue"`. The phone gets a short acknowledgement and still receives exactly one answer when the run finishes. `!watch` subscribes the thread to additional completion, failure, idle and decision notices so other watchers can follow the work without polling.
+If a session is busy, the next prompt is queued with OpenCode's `delivery: "queue"`. The phone gets a short acknowledgement and still receives exactly one answer when the run finishes. `!watch` subscribes the thread to additional completion, failure, idle and decision notices so other watchers can follow the work without polling. A `!watch <session|#n>` confirmation carries the watched session marker and moves that email thread to the watched session, so replies to the confirmation continue in the watched session rather than the thread the command arrived in; `!use <session>` or `!default` switches away.
 
 While a session is working, `session.text.delta` text is buffered. With progressive replies enabled it is sent as throttled "Working on …" emails on the same thread, and the final mail contains only the text not already mailed, so one prompt never produces a duplicate terminal answer. With progressive replies disabled no working mail is sent; the full reply arrives in one final mail. The buffer also preserves leading output when a question ends the run before the assistant message is committed. The default interval is 20 seconds (about 180 mails/hour, below the practical 220/hour ceiling); it is configurable with `emailProgress` / `AC_EMAIL_PROGRESS` and `emailProgressIntervalMs` / `AC_EMAIL_PROGRESS_INTERVAL_MS`.
 
@@ -185,9 +186,22 @@ OPENPGP4FPR:FPR#v=3&s=AUTHCODE&a=you%40example.org&n=Bot+contact
 - live status via RPC events and background polling: configured/unconfigured state, remote mode, learned fingerprint, established state (key known), SecureJoin verification/status, queued reply count, quarantined inbound count and warning, open questions, unconfirmed question answers and last question warning, bound session, last read receipt, last error, **Last push message**, **Last manual interval fetch message**, and **Last response** (a roughly 64-character preview);
 - **Email session**: list open projects/sessions and switch the email thread to a session by title, or choose **None** to disable the bridge; the switch is announced as a new email thread. Session-screen command and location-menu item switch to the current session, and a command-palette action disables it;
 - **Remote controls**: independent gates for permission decisions, high-risk email approval, questions, session output, terminal tail, project file sending, watch subscriptions, read receipts, and progressive replies with an adjustable interval;
-- **Delete mail after processing** (off by default), **Rescan inbox**, **Reset contact**, and **Save & restart**.
+- **Delete mail after processing** (off by default), **Rescan inbox**, **Reset contact**, and **Save & restart**;
+- **Debug**: an optional **Debug mode (local trace)** switch, **Echo self-test** and **Session self-test** loopback buttons, **Clear trace log**, live status for the last self-test, and a bounded live trace of inbound, routing, session, progress, outbound and receipt events (see [Debug mode and loopback self-test](#debug-mode-and-loopback-self-test)).
 
 Saved passwords and private keys are hidden; leaving a password field blank keeps the saved value for the same server destination. Changing IMAP/SMTP host, port, security, user or TLS verification requires re-entering the password before testing or saving.
+
+## Debug mode and loopback self-test
+
+Debug mode is local-only, off by default, and never changes trust, routing, encryption or the pinned-contact gate. Enable **Debug mode (local trace)** in the GUI and click **Save & restart** (or set `AC_DEBUG=true`). While running, the bridge keeps an in-memory ring of at most 1000 trace entries covering lifecycle, IMAP connect/fetch/IDLE/poll checks, parsed and rejected inbound mail, routing decisions, remote commands, session prompts and wait completion, aggregated `session.text.delta` progress, progressive/final outbound mail, outbox retries and read receipts. Each entry records `{ seq, at, area, event, detail }`; detail is flattened and capped at about 1200 characters. Configured IMAP/SMTP passwords, SecureJoin auth codes, key passphrases, the private key and any PEM private-key block are replaced with `[redacted]` or `[redacted private key]` before an entry is stored. The ring resets when the bridge restarts; it is never written to disk.
+
+The RPC API exposes:
+
+- `getDebugLog({ after?, limit? })` → `{ enabled, entries, next, selfTest }`, where `after` returns entries newer than that sequence number, `limit` is capped at 500 (200 in the GUI poller), and `next` is the last allocated sequence number;
+- `clearDebugLog()` → clears entries and resets the sequence;
+- `runSelfTest({ mode: 'echo' | 'session', sessionID?, text? })` → starts one loopback probe and returns `{ started, mode, probeID, sessionID }`.
+
+Both self-tests send exactly one encrypted, signed probe from the bridge account to itself. **Echo** verifies inbound IMAP delivery and outbound SMTP by mailing back an encrypted echo containing the probe text. **Session** sends the probe through the selected or bound OpenCode session (defaulting to the contact's bound session), waits for the run to finish, and mails the terminal answer back through the normal reply path. The probe headers (`X-OpenCode-Debug-Probe`, `X-OpenCode-Debug-Echo`, `X-OpenCode-Debug-Result`, `X-OpenCode-Debug-Progress`) carry a one-time random UUID nonce created by the running bridge. A probe reply is accepted only while Debug mode is on, while its exact nonce is the active self-test, from the bridge's own address in the authenticated outer `From:` header, and encrypted and signed by the bridge identity. Ordinary mail from the bridge address, and probe headers with any other sender or stale/unknown nonce, still go through the normal pinned-contact gate and are rejected. A self-test cannot be started while another is active (five-minute safety window); the GUI shows its state, round trip, output count and any error.
 
 ## Settings reference
 
@@ -236,6 +250,7 @@ All fields can be set in the GUI, in the `options` object, or with environment v
 | Progressive replies / `emailProgress` | `AC_EMAIL_PROGRESS` | Mail throttled working updates while the agent runs | `true` |
 | Progress interval / `emailProgressIntervalMs` | `AC_EMAIL_PROGRESS_INTERVAL_MS` | Minimum milliseconds between progressive mails | `20000` |
 | Delete after processing / `deleteAfterRead` | `AC_DELETE_AFTER_READ` | Expunge each successfully handled message from the IMAP server | `false` |
+| Debug mode / `debugMode` | `AC_DEBUG` | Local-only bounded trace log and loopback self-tests; never changes trust or routing | `false` |
 
 ## Messages and attachments
 
@@ -258,7 +273,7 @@ The IMAP/SMTP checkpoint logic is ported from `opencode-email-sync` (MIT); see [
 - The Psychoscript GUI plugin API is experimental and tied to the pinned `@opencode/plugin` 2.6.3 / contract `1.21`. The GUI declares `server-write` because `Server.RpcAsync` requires it on that host; no legacy Electron `.cjs` GUI bundle is used.
 - In Autocrypt mode this is Autocrypt Level 1: opportunistic encryption gated by a pinned fingerprint, not a verified-chat protocol. A plaintext Autocrypt message cannot authenticate the `From:` address, so use `AC_REQUIRE_ENCRYPTED=true` or SecureJoin mode if that matters. SecureJoin mode performs a verified handshake for the pinned contact and rejects plaintext afterwards.
 - Inbound header values are flattened before they reach outbound headers, prompts or the filesystem; attachments are written with exclusive-create so pre-placed symlinks cannot redirect writes.
-- OpenPGP/MIME exposes `To`, `Subject`, and `Date` on the outside; there is no header protection.
+- OpenPGP/MIME keeps compatibility `To`, `Subject`, and `Date` headers on the outside because ordinary mail clients route with them. Encrypted mail also carries protected inner headers (`protected-headers="v1"; hp="cipher"`) with the authenticated sender, recipient, subject, thread, chat marker and receipt headers, and Delta Chat uses those inner values for routing and receipts. The bridge itself routes encrypted inbound mail only from the authenticated inner headers (falling back to a hash of the signed entity for Message-ID). Plaintext Autocrypt mail still relies on unauthenticated outer headers, so use SecureJoin or `AC_REQUIRE_ENCRYPTED=true` when that matters.
 - No group chats or reactions. Encrypted read receipts are supported.
 - Multiple-choice answers use the server form API (`ctx.session.form.reply`). The GUI event fallback is only for older hosts without that API.
 - High-risk email approval is an explicit opt-in. It can approve shell-like permission prompts, so leave it off unless the phone is a trusted control surface.

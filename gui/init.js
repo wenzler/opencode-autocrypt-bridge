@@ -54,6 +54,9 @@ module.exports = plugin.defineWindow((ctx) => {
     appliedMailKey: '',
     selectedSessionID: '',
     form: {},
+    debugLog: { enabled: false, entries: [], next: 0, selfTest: null },
+    debugAfter: 0,
+    debugVersion: 0,
   }
 
   for (const editor of Object.values(editors)) {
@@ -180,6 +183,61 @@ module.exports = plugin.defineWindow((ctx) => {
     return secureJoinProgress(state.status || {})
   }
 
+  function emptyDebugLog(enabled = false) {
+    return { enabled: Boolean(enabled), entries: [], next: 0, selfTest: null }
+  }
+
+  async function refreshDebug({ reset = false } = {}) {
+    const status = state.status || {}
+    if (!status.debugMode) {
+      const had = Boolean(
+        (state.debugLog && state.debugLog.enabled)
+        || (state.debugLog && state.debugLog.entries && state.debugLog.entries.length)
+        || (state.debugLog && state.debugLog.selfTest),
+      )
+      state.debugLog = emptyDebugLog(false)
+      state.debugAfter = 0
+      if (had || reset) {
+        state.debugVersion = (state.debugVersion || 0) + 1
+        return true
+      }
+      return false
+    }
+    try {
+      let cursor = reset ? 0 : Math.max(0, Number(state.debugAfter) || 0)
+      let clearLocal = Boolean(reset)
+      let log = await rpc('getDebugLog', { after: cursor, limit: 200 })
+      if (!log) return false
+      if (!reset && Number(log.next || 0) < cursor) {
+        // The bridge restarted and its in-memory sequence restarted at zero.
+        cursor = 0
+        clearLocal = true
+        log = await rpc('getDebugLog', { after: 0, limit: 200 })
+      }
+      const incoming = Array.isArray(log.entries) ? log.entries : []
+      const previous = clearLocal ? emptyDebugLog(Boolean(log.enabled)) : (state.debugLog || emptyDebugLog())
+      const previousEntries = previous.entries || []
+      const merged = [...(clearLocal ? [] : previousEntries), ...incoming].slice(-200)
+      const selfTest = log.selfTest || null
+      const next = Number(log.next) || 0
+      const previousKey = `${Boolean(previous.enabled)}|${JSON.stringify(previous.selfTest || null)}|${previousEntries.length}|${previousEntries.length ? previousEntries[previousEntries.length - 1].seq : ''}`
+      const nextLog = { enabled: Boolean(log.enabled), entries: merged, next, selfTest }
+      const nextKey = `${nextLog.enabled}|${JSON.stringify(selfTest)}|${merged.length}|${merged.length ? merged[merged.length - 1].seq : ''}`
+      const dirty = clearLocal || incoming.length > 0 || previousKey !== nextKey
+      state.debugLog = nextLog
+      state.debugAfter = incoming.length
+        ? (Number(incoming[incoming.length - 1].seq) || next)
+        : cursor
+      if (dirty) {
+        state.debugVersion = (state.debugVersion || 0) + 1
+        return true
+      }
+    } catch {
+      // Keep the last good trace while the server is reconnecting.
+    }
+    return false
+  }
+
   function applySessions(nextSessions) {
     const previous = state.sessions
     const previousBound = previous
@@ -207,6 +265,7 @@ module.exports = plugin.defineWindow((ctx) => {
     }
     state.status = status || null
     applySessions(sessions)
+    await refreshDebug({ reset: true })
     state.loaded = true
     changed.Fire()
   }
@@ -255,6 +314,9 @@ module.exports = plugin.defineWindow((ctx) => {
         if (JSON.stringify(sessions) !== previousSessions || state.selectedSessionID !== previousSelected) {
           dirty = true
         }
+      }
+      if ((status && status.debugMode) || (state.debugLog && state.debugLog.enabled)) {
+        if (await refreshDebug()) dirty = true
       }
       if (dirty) changed.Fire()
     } catch {
@@ -305,6 +367,58 @@ module.exports = plugin.defineWindow((ctx) => {
       Toast.Error(label, text)
     } finally {
       state.busy = false
+      changed.Fire()
+    }
+  }
+
+  function debugSessionTarget() {
+    const selected = String(state.selectedSessionID || '').trim()
+    if (selected && selected !== 'none') return selected
+    const bound = state.sessions && state.sessions.boundSessionID
+      ? String(state.sessions.boundSessionID).trim()
+      : ''
+    if (bound) return bound
+    return String((state.status && state.status.sessionID) || '').trim()
+  }
+
+  async function runDebugSelfTest(modeName) {
+    if (state.busy) return
+    state.busy = true
+    state.message = ''
+    changed.Fire()
+    try {
+      const input = { mode: modeName }
+      if (modeName === 'session') {
+        const target = debugSessionTarget()
+        if (!target) throw new Error('Select or bind a session before running the session self-test')
+        input.sessionID = target
+      }
+      const result = await rpc('runSelfTest', input)
+      state.message = `Debug ${modeName} self-test started${result && result.probeID ? ` (probe ${String(result.probeID).slice(0, 8)})` : ''}. It mails the bridge account itself and completes in the debug trace below.`
+      await refreshDebug({ reset: true })
+      Toast.Success('Debug self-test started')
+    } catch (error) {
+      const text = errorText(error)
+      state.message = text
+      Toast.Error('Debug self-test failed', text)
+    } finally {
+      state.busy = false
+      changed.Fire()
+    }
+  }
+
+  async function clearDebugTrace() {
+    try {
+      await rpc('clearDebugLog')
+      state.debugLog = emptyDebugLog(Boolean(state.status && state.status.debugMode))
+      state.debugAfter = 0
+      await refreshDebug({ reset: true })
+      state.message = 'Debug trace log cleared.'
+      changed.Fire()
+    } catch (error) {
+      const text = errorText(error)
+      state.message = text
+      Toast.Error('Clear debug log failed', text)
       changed.Fire()
     }
   }
@@ -423,6 +537,34 @@ module.exports = plugin.defineWindow((ctx) => {
     return options
   }
 
+  function debugSelfTestText() {
+    const test = state.debugLog && state.debugLog.selfTest
+    if (!test) return 'Self-test: none'
+    const bits = [`Self-test: ${test.state || 'unknown'} (${test.mode || 'echo'})`]
+    if (test.sessionID) bits.push(`session ${test.sessionID}`)
+    if (test.roundTripMs) bits.push(`${test.roundTripMs} ms`)
+    if (test.outputs) bits.push(`${test.outputs} output(s)`)
+    if (test.updatedAt) bits.push(`updated ${new Date(test.updatedAt).toLocaleTimeString()}`)
+    if (test.lastError) bits.push(`error: ${test.lastError}`)
+    return bits.join(' · ')
+  }
+
+  function debugLogText() {
+    if (!state.status || !state.status.debugMode) {
+      return 'Debug mode is off. Enable Debug mode and click Save & restart to capture a local trace and run self-tests.'
+    }
+    const entries = (state.debugLog && state.debugLog.entries) || []
+    if (!entries.length) {
+      return `${debugSelfTestText()}\n\nNo debug events yet. Incoming, session and outbound activity will appear here.`
+    }
+    return entries.slice(-80).map((entry) => {
+      const at = String(entry.at || '')
+      const time = at.length >= 23 ? at.slice(11, 23) : at
+      const detail = String(entry.detail || '').replace(/[\r\n]+/g, ' ').slice(0, 320)
+      return `${time} ${entry.area || '?'}/${entry.event || '?'}${detail ? ` — ${detail}` : ''}`
+    }).join('\n')
+  }
+
   function statusText() {
     const current = state.status
     if (!current) return 'Loading…'
@@ -458,6 +600,8 @@ module.exports = plugin.defineWindow((ctx) => {
       `Last push message: ${current.lastPushMessage || '(none)'}`,
       `Last manual interval fetch message: ${current.lastManualFetchMessage || '(none)'}`,
       `Last response: ${current.lastResponsePreview || '(none)'}`,
+      `Debug mode: ${current.debugMode ? 'on' : 'off'}`,
+      ...(current.debugMode ? [debugSelfTestText()] : []),
       ...(current.lastError ? [`Last error: ${current.lastError}`] : []),
     ]
     return lines.join('\n')
@@ -477,6 +621,7 @@ module.exports = plugin.defineWindow((ctx) => {
       JSON.stringify(state.settings),
       state.status ? JSON.stringify(state.status) : '',
       state.sessions ? JSON.stringify(state.sessions) : '',
+      String(state.debugVersion || 0),
       editorVersions,
     ].join('~')
   }
@@ -871,6 +1016,52 @@ module.exports = plugin.defineWindow((ctx) => {
       ),
     ]
 
+    const debugApplied = Boolean(state.status && state.status.debugMode)
+    const debugTarget = debugSessionTarget()
+    const debugEntries = (state.debugLog && state.debugLog.entries) || []
+    const debugRows = [
+      row(
+        'debugMode',
+        'Debug mode (local trace)',
+        'Records a bounded, secret-redacted live trace of IMAP, routing, session events and replies in memory. Debug never changes trust, routing or encryption. Save & restart to apply.',
+        toggle('debugMode', 'Debug mode (local trace)', setupBlocked),
+      ),
+      row(
+        'debugSelfTest',
+        'Loopback self-test',
+        debugApplied
+          ? `${debugSelfTestText()}. Echo sends one encrypted probe from the bridge account to itself and verifies the echoed reply. Session sends a probe through the selected session and verifies the terminal answer arrives back by mail. Probes use one-time nonces and run only while Debug mode is on.`
+          : 'Turn on Debug mode and click Save & restart first. Self-tests send encrypted probe mail from the bridge account to itself to verify inbound IMAP, session flow and outbound SMTP.',
+        ui.row({ gap: ROW_GAP }, [
+          ui.button({
+            text: 'Echo self-test',
+            size: 'small',
+            disabled: busy || setupBlocked || !debugApplied || !(state.status && state.status.running),
+            onPress: view.Handler(() => { void runDebugSelfTest('echo') }),
+          }),
+          ui.button({
+            text: 'Session self-test',
+            size: 'small',
+            disabled: busy || setupBlocked || !debugApplied || !(state.status && state.status.running) || !debugTarget,
+            onPress: view.Handler(() => { void runDebugSelfTest('session') }),
+          }),
+        ]),
+      ),
+      row(
+        'debugLog',
+        'Live debug trace',
+        debugApplied
+          ? `Showing the last ${debugEntries.length} event(s), newest last. Credentials and keys are redacted before entries are kept.`
+          : 'No trace is captured while Debug mode is off.',
+        ui.button({
+          text: 'Clear trace log',
+          size: 'small',
+          disabled: !debugApplied,
+          onPress: view.Handler(() => { void clearDebugTrace() }),
+        }),
+      ),
+    ]
+
     const statusRows = [
       row(
         'currentState',
@@ -923,6 +1114,14 @@ module.exports = plugin.defineWindow((ctx) => {
       section('Sessions', undefined, sessionsRows, [
         ui.code({ content: sessionText(), language: 'text', wrap: true }),
       ]),
+      section(
+        'Debug',
+        'Local-only diagnostics: watch IMAP, routing, session events, replies and receipts live. Self-test probes use the bridge’s own mail account and one-time nonces; ordinary mail from the bridge address is still rejected.',
+        debugRows,
+        [
+          ui.code({ content: debugLogText(), language: 'text', wrap: true }),
+        ],
+      ),
       section('Status', undefined, statusRows, [
         ui.code({ content: statusText(), language: 'text', wrap: true }),
         ...(state.message
@@ -947,6 +1146,8 @@ module.exports = plugin.defineWindow((ctx) => {
       { id: 'emailHighRiskDecisions', title: 'High-risk email approval', keywords: 'danger shell file access' },
       { id: 'emailReadReceipts', title: 'Read receipts', keywords: 'mdn receipt confirmation' },
       { id: 'emailProgress', title: 'Progressive replies', keywords: 'partial streaming updates working' },
+      { id: 'debugMode', title: 'Debug mode and self-test', keywords: 'trace debug selftest loopback imap smtp log' },
+      { id: 'debugLog', title: 'Live debug trace', keywords: 'trace debug log events' },
       { id: 'deleteAfterRead', title: 'Delete after processing', keywords: 'imap expunge mailbox cleanup' },
     ],
     renderActions: (view) => view.Memo('actions', `${changed.Version()}:${state.busy ? 1 : 0}`, () => ui.button({
@@ -1002,7 +1203,7 @@ module.exports = plugin.defineWindow((ctx) => {
   task.spawn(async () => {
     await loadInitial()
     while (!task.signal.aborted) {
-      await task.wait(5)
+      await task.wait(state.status && state.status.debugMode ? 2 : 5)
       if (task.signal.aborted) break
       await pollBackground()
     }

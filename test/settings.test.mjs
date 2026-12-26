@@ -81,8 +81,13 @@ function findNode(node, predicate, seen = new WeakSet()) {
   return null
 }
 
-async function renderSettingsGui(initialSettings, initialStatus) {
+async function renderSettingsGui(
+  initialSettings,
+  initialStatus,
+  initialDebug = () => ({ enabled: false, entries: [], next: 0, selfTest: null }),
+) {
   const helpers = loadGuiHelpers()
+  const called = []
   const ui = {}
   for (const name of [
     'button', 'code', 'col', 'field', 'markdown', 'row', 'select',
@@ -130,9 +135,25 @@ async function renderSettingsGui(initialSettings, initialStatus) {
             return {
               IsLive: () => true,
               Connected: { Connect: () => ({ Disconnect() {} }) },
-              RpcAsync: async (_rpcId, method) => {
+              RpcAsync: async (_rpcId, method, input) => {
+                called.push({ method, input })
                 if (method === 'getSettings') return { ok: true, json: { output: initialSettings() } }
                 if (method === 'getStatus') return { ok: true, json: { output: initialStatus() } }
+                if (method === 'getDebugLog') return { ok: true, json: { output: initialDebug(input) } }
+                if (method === 'clearDebugLog') return { ok: true, json: { output: { accepted: true } } }
+                if (method === 'runSelfTest') {
+                  return {
+                    ok: true,
+                    json: {
+                      output: {
+                        started: true,
+                        mode: input && input.mode ? input.mode : 'echo',
+                        probeID: 'probe-123',
+                        sessionID: input && input.sessionID ? input.sessionID : '',
+                      },
+                    },
+                  }
+                }
                 if (method === 'listSessions') {
                   return {
                     ok: true,
@@ -193,7 +214,7 @@ async function renderSettingsGui(initialSettings, initialStatus) {
     Memo: (_key, _version, build) => build(),
     Handler: (callback) => callback,
   }
-  return { helpers, page, registrations, view }
+  return { helpers, page, registrations, view, called }
 }
 
 test('one settings registry drives the RPC schema, stored values and GUI helpers', async () => {
@@ -205,6 +226,13 @@ test('one settings registry drives the RPC schema, stored values and GUI helpers
   const methods = BridgeRpc.methods
   assert.deepEqual(Object.keys(methods.updateSettings.input.properties), SETTING_KEYS)
   assert.equal(methods.getSettings.output.properties.hasSecureJoinAuth.type, 'boolean')
+  assert.equal(methods.getStatus.output.properties.debugMode.type, 'boolean')
+  assert.equal(methods.getDebugLog.output.properties.enabled.type, 'boolean')
+  assert.deepEqual(methods.getDebugLog.input.properties.after, { type: 'number' })
+  assert.ok(methods.clearDebugLog)
+  assert.deepEqual(methods.runSelfTest.input.properties.mode.enum, ['echo', 'session'])
+  assert.equal(SETTING_SPECS.debugMode.fallback, false)
+  assert.equal(UI_DEFAULTS.debugMode, false)
 
   const helpers = loadGuiHelpers()
   assert.deepEqual(helpers.SETTING_KEYS, SETTING_KEYS)
@@ -437,4 +465,107 @@ test('Autocrypt key confirmation does not claim SecureJoin verification', () => 
   )
   assert.equal(securejoin.verified, false)
   assert.equal(securejoin.next.id, 'verify')
+})
+
+test('the GUI shows the live debug trace, self-test controls and debug status when enabled', async () => {
+  const helpers = loadGuiHelpers()
+  const settings = {
+    ...helpers.UI_DEFAULTS,
+    address: 'bot@example.org',
+    imapHost: 'imap.example.org',
+    smtpHost: 'smtp.example.org',
+    pinnedContact: 'contact@example.net',
+    pinnedFingerprint: FPR,
+    hasImapPassword: true,
+    hasSmtpPassword: true,
+    remoteMode: 'autocrypt',
+    debugMode: true,
+  }
+  const status = {
+    configured: true,
+    running: true,
+    remoteMode: 'autocrypt',
+    address: 'bot@example.org',
+    pinnedContact: 'contact@example.net',
+    pinnedFingerprint: FPR,
+    learnedFingerprint: FPR,
+    established: true,
+    verified: false,
+    secureJoin: {},
+    sessionID: 'session-1',
+    sessionTitle: 'Phase A',
+    sessionDirectory: '/work/alpha',
+    queuedReplies: 0,
+    quarantinedInbound: 0,
+    openQuestions: 0,
+    stalledAnswers: 0,
+    lastQuestionWarning: '',
+    lastPushMessage: '',
+    lastManualFetchMessage: '',
+    lastResponsePreview: '',
+    debugMode: true,
+  }
+  const debugLog = () => ({
+    enabled: true,
+    entries: [{
+      seq: 3,
+      at: '2026-12-26T10:11:12.000Z',
+      area: 'inbound',
+      event: 'received',
+      detail: 'summary="debug ping"',
+    }],
+    next: 3,
+    selfTest: {
+      id: 'probe-123',
+      mode: 'echo',
+      state: 'complete',
+      sessionID: '',
+      startedAt: 1000,
+      updatedAt: 2000,
+      roundTripMs: 123,
+      outputs: 1,
+      lastError: '',
+    },
+  })
+  const rendered = await renderSettingsGui(() => settings, () => status, debugLog)
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  const tree = rendered.page.render(rendered.view)
+  const strings = [...collectStrings(tree)]
+  for (const marker of [
+    'Debug mode: on',
+    'Self-test: complete (echo)',
+    'Debug mode (local trace)',
+    'Echo self-test',
+    'Session self-test',
+    'Clear trace log',
+    'inbound/received',
+    'summary="debug ping"',
+  ]) {
+    assert.ok(strings.some((text) => text.includes(marker)), `${marker} is shown in debug mode`)
+  }
+  assert.ok(rendered.called.some((entry) => entry.method === 'getDebugLog'))
+
+  const echoButton = findNode(tree, (node) => node.kind === 'button' && node.props && node.props.text === 'Echo self-test')
+  assert.ok(echoButton)
+  assert.equal(echoButton.props.disabled, false)
+  echoButton.props.onPress()
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.ok(rendered.called.some((entry) => entry.method === 'runSelfTest' && entry.input && entry.input.mode === 'echo'))
+
+  const clearButton = findNode(rendered.page.render(rendered.view), (node) => (
+    node.kind === 'button' && node.props && node.props.text === 'Clear trace log'
+  ))
+  assert.ok(clearButton)
+  assert.equal(clearButton.props.disabled, false)
+  clearButton.props.onPress()
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.ok(rendered.called.some((entry) => entry.method === 'clearDebugLog'))
+
+  const offRendered = await renderSettingsGui(
+    () => ({ ...settings, debugMode: false }),
+    () => ({ ...status, debugMode: false, established: false, learnedFingerprint: '', secureJoin: {} }),
+  )
+  const offStrings = [...collectStrings(offRendered.page.render(offRendered.view))]
+  assert.ok(offStrings.some((text) => text.includes('Debug mode: off')))
+  assert.ok(offStrings.some((text) => text.includes('No trace is captured while Debug mode is off.')))
 })

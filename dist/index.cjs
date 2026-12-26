@@ -136238,6 +136238,13 @@ function encodeHeader(value3) {
 function safeHeaderValue(value3, maxLength = 512) {
   return String(value3 ?? "").replace(/[\r\n\x00-\x1f\x7f]/g, " ").replace(/\s+/g, " ").trim().slice(0, maxLength);
 }
+function formatMailbox(name3, address) {
+  const cleanName = safeHeaderValue(name3, 120).replace(/["\\]/g, "");
+  const cleanAddress = safeHeaderValue(address, 320);
+  if (!cleanName) return `<${cleanAddress}>`;
+  const encodedName = /^[\x20-\x7e]*$/.test(cleanName) ? `"${cleanName}"` : encodeHeader(cleanName);
+  return `${encodedName} <${cleanAddress}>`;
+}
 function safeHeaderLine(value3) {
   const text = String(value3 ?? "").replace(/[\r\n\x00-\x1f\x7f]/g, " ");
   const colon = text.indexOf(":");
@@ -136299,11 +136306,17 @@ function attachmentPart(attachment) {
     base64Lines(attachment.content)
   ].join("");
 }
-function buildInnerMime({ text, attachments = [], headers: extraHeaders = [] }) {
+function buildInnerMime({
+  text,
+  attachments = [],
+  headers: extraHeaders = [],
+  protectedHeaders = false
+}) {
   const boundary = `opencode-${(0, import_node_crypto11.randomUUID)()}`;
   const parts2 = [textPart(text), ...attachments.map(attachmentPart)];
   const body = parts2.map((part) => `--${boundary}${CRLF2}${part}${CRLF2}`).join("") + `--${boundary}--${CRLF2}`;
-  const contentType = `multipart/mixed; boundary="${boundary}"`;
+  const protection = protectedHeaders ? '; protected-headers="v1"; hp="cipher"' : "";
+  const contentType = `multipart/mixed; boundary="${boundary}"${protection}`;
   const headers = [
     ...extraHeaders.map(safeHeaderLine).filter(Boolean),
     `MIME-Version: 1.0`,
@@ -136382,18 +136395,17 @@ function buildMail({
   body,
   headers = [],
   from,
-  autocryptAddress
+  autocryptAddress,
+  date
 }) {
-  const name3 = safeHeaderValue(cfg.displayName, 120).replace(/"/g, "");
-  const fromName = /^[\x20-\x7e]*$/.test(name3) ? `"${name3}"` : encodeHeader(name3);
-  const fromAddress2 = safeHeaderValue(from || `${fromName} <${safeHeaderValue(cfg.address, 320)}>`, 320);
+  const fromAddress2 = safeHeaderValue(from || formatMailbox(cfg.displayName, cfg.address), 320);
   const toAddress = safeHeaderValue(to, 320);
   const replyId = headerMessageId(inReplyTo);
   const headerLines = [
     `From: ${fromAddress2}`,
     `To: <${toAddress}>`,
-    `Subject: ${encodeHeader(subject)}`,
-    `Date: ${(/* @__PURE__ */ new Date()).toUTCString()}`,
+    `Subject: ${encodeHeader(safeHeaderValue(subject, 1e3))}`,
+    `Date: ${date || (/* @__PURE__ */ new Date()).toUTCString()}`,
     `Message-ID: ${headerMessageId(messageId)}`,
     ...replyId ? [`In-Reply-To: ${replyId}`, `References: ${replyId}`] : [],
     ...publicB64 ? [`Autocrypt: ${autocryptHeader(autocryptAddress || cfg.address, publicB64, cfg.key.preferEncryptMutual)}`] : [],
@@ -136597,14 +136609,26 @@ async function deleteProcessedMessage(client, uid, log2) {
   }
 }
 async function startImap(cfg, store, onMessage, signal, log2, clientFactory = (options2) => new import_imapflow.ImapFlow(options2), onDiagnostic = () => {
+}, onDebug = () => {
 }) {
+  const trace = (event, detail) => {
+    try {
+      onDebug(event, detail);
+    } catch {
+    }
+  };
   let failures = 0;
   while (!signal.aborted) {
+    trace("connect", `host=${cfg.imap.host}:${cfg.imap.port} user=${cfg.imap.user} mailbox=${cfg.imap.mailbox}`);
     const client = clientFactory(imapOptions(cfg, cfg.imap.password));
     let fetchSource = "";
     let pushReceived = false;
-    client.on("error", () => log2("IMAP connection error; reconnecting"));
-    client.on("exists", () => {
+    client.on("error", (error3) => {
+      trace("error", error3?.message || "IMAP connection error; reconnecting");
+      log2("IMAP connection error; reconnecting");
+    });
+    client.on("exists", (data) => {
+      trace("exists", `idling=${Boolean(client.idling)} count=${data?.count ?? ""}`);
       if (client.idling) {
         pushReceived = true;
         void client.noop().catch(() => {
@@ -136622,21 +136646,31 @@ async function startImap(cfg, store, onMessage, signal, log2, clientFactory = (o
         if (!mailbox) throw new Error("IMAP mailbox unavailable");
         const validity = String(mailbox.uidValidity);
         const start = checkpointStart(store, cfg.imap.mailbox, validity, mailbox.uidNext);
+        trace(
+          "mailbox",
+          `mailbox=${cfg.imap.mailbox} uidValidity=${validity} uidNext=${mailbox.uidNext} existing=${mailbox.exists} fetchFromUid=${start} source=${fetchSource || "startup"}`
+        );
         if (mailbox.exists > 0) {
           const metadata = [];
           for await (const message of client.fetch(`${start}:*`, { uid: true, size: true }, { uid: true })) {
             if (message.uid >= start) metadata.push({ uid: message.uid, size: message.size ?? Infinity });
           }
           metadata.sort((a, b) => a.uid - b.uid);
+          if (metadata.length) {
+            trace("fetch-list", `source=${fetchSource || "startup"} fromUid=${start} count=${metadata.length} uids=${metadata.slice(0, 20).map((m) => m.uid).join(",")}`);
+          }
           for (const message of metadata) {
             if (signal.aborted) break;
             const key5 = checkpointKey(cfg.imap.mailbox);
+            const source = fetchSource || "startup";
             if (message.size > cfg.maxMessageBytes) {
               store.set(key5, { validity, uid: message.uid });
+              trace("fetch-skip", `uid=${message.uid} source=${source} reason=oversized bytes=${message.size}`);
               continue;
             }
             const fetched = await client.fetchOne(message.uid, { source: true }, { uid: true });
             if (fetched?.source) {
+              trace("fetch", `uid=${message.uid} source=${source} bytes=${fetched.source.length}`);
               try {
                 const result3 = await onMessage(fetched.source);
                 if (fetchSource === "push" || fetchSource === "poll") {
@@ -136647,14 +136681,18 @@ async function startImap(cfg, store, onMessage, signal, log2, clientFactory = (o
                 }
                 if (result3 === "skip") {
                   store.set(key5, { validity, uid: message.uid });
+                  trace("checkpoint", `uid=${message.uid} outcome=quarantined`);
                   log2(`Inbound message UID ${message.uid} was quarantined`);
                 } else if (result3 !== false) {
                   store.set(key5, { validity, uid: message.uid });
+                  trace("checkpoint", `uid=${message.uid} outcome=handled`);
                   if (cfg.imap.deleteAfterRead) await deleteProcessedMessage(client, message.uid, log2);
                 } else {
+                  trace("checkpoint", `uid=${message.uid} outcome=retry`);
                   log2(`Inbound message UID ${message.uid} will be retried`);
                 }
               } catch (error3) {
+                trace("handler-error", `uid=${message.uid} error=${error3?.message || error3}`);
                 log2(`Failed to handle message UID ${message.uid}: ${error3.message}`);
               }
             }
@@ -136662,6 +136700,7 @@ async function startImap(cfg, store, onMessage, signal, log2, clientFactory = (o
         }
         if (client.capabilities.has("IDLE")) {
           pushReceived = false;
+          trace("idle", `timeoutMs=${cfg.imap.pollIntervalMs}`);
           const idle = client.idle();
           const wake = new AbortController();
           const stopWake = () => wake.abort();
@@ -136675,13 +136714,16 @@ async function startImap(cfg, store, onMessage, signal, log2, clientFactory = (o
             signal.removeEventListener("abort", stopWake);
           }
           fetchSource = pushReceived ? "push" : "poll";
+          trace("wake", `source=${fetchSource} pushReceived=${pushReceived}`);
         } else {
+          trace("no-idle", `pollIntervalMs=${cfg.imap.pollIntervalMs}`);
           await sleep3(cfg.imap.pollIntervalMs, signal);
           if (!signal.aborted) await client.noop();
           fetchSource = "poll";
         }
       }
     } catch (error3) {
+      trace("loop-error", error3?.message || String(error3));
       if (!signal.aborted) log2(`IMAP loop error: ${error3.message}`);
     } finally {
       signal.removeEventListener("abort", abort);
@@ -136691,9 +136733,18 @@ async function startImap(cfg, store, onMessage, signal, log2, clientFactory = (o
       await sleep3(Math.min(6e4, 1e3 * 2 ** Math.min(failures++, 6)), signal);
     }
   }
+  trace("stopped", "IMAP loop stopped");
   log2("IMAP loop stopped");
 }
-async function rescanMailbox(cfg, store, onMessage, log2, signal = new AbortController().signal, clientFactory = (options2) => new import_imapflow.ImapFlow(options2)) {
+async function rescanMailbox(cfg, store, onMessage, log2, signal = new AbortController().signal, clientFactory = (options2) => new import_imapflow.ImapFlow(options2), onDebug = () => {
+}) {
+  const trace = (event, detail) => {
+    try {
+      onDebug(event, detail);
+    } catch {
+    }
+  };
+  trace("connect", `host=${cfg.imap.host}:${cfg.imap.port} user=${cfg.imap.user} mailbox=${cfg.imap.mailbox}`);
   const client = clientFactory(imapOptions(cfg, cfg.imap.password));
   const abort = () => client.close();
   signal.addEventListener("abort", abort, { once: true });
@@ -136704,24 +136755,29 @@ async function rescanMailbox(cfg, store, onMessage, log2, signal = new AbortCont
     if (!mailbox) throw new Error("IMAP mailbox unavailable");
     const validity = String(mailbox.uidValidity);
     const checkpoint = checkpointKey(cfg.imap.mailbox);
+    trace("mailbox", `mailbox=${cfg.imap.mailbox} uidValidity=${validity} uidNext=${mailbox.uidNext} existing=${mailbox.exists} source=rescan`);
     const metadata = [];
     for await (const message of client.fetch("1:*", { uid: true, size: true }, { uid: true })) {
       if (signal.aborted) break;
       if (message.uid) metadata.push({ uid: message.uid, size: message.size ?? Infinity });
     }
     metadata.sort((a, b) => a.uid - b.uid);
+    trace("fetch-list", `source=rescan count=${metadata.length} uids=${metadata.slice(-20).map((m) => m.uid).join(",")}`);
     let processed = 0;
     for (const message of metadata) {
       if (signal.aborted) break;
       if (message.size > cfg.maxMessageBytes) {
+        trace("fetch-skip", `uid=${message.uid} source=rescan reason=oversized bytes=${message.size}`);
         log2(`Rescan skipped oversized message UID ${message.uid}`);
         continue;
       }
       const fetched = await client.fetchOne(message.uid, { source: true }, { uid: true });
       if (!fetched?.source) continue;
+      trace("fetch", `uid=${message.uid} source=rescan bytes=${fetched.source.length}`);
       try {
         const result3 = await onMessage(fetched.source);
         if (result3 === false) {
+          trace("checkpoint", `uid=${message.uid} outcome=retry`);
           log2(`Rescan will retry message UID ${message.uid}`);
           continue;
         }
@@ -136729,12 +136785,15 @@ async function rescanMailbox(cfg, store, onMessage, log2, signal = new AbortCont
         const previousUid = current && current.validity === validity ? Number(current.uid) || 0 : 0;
         store.set(checkpoint, { validity, uid: Math.max(previousUid, message.uid) });
         if (result3 === "skip") {
+          trace("checkpoint", `uid=${message.uid} outcome=quarantined`);
           log2(`Rescan quarantined message UID ${message.uid}; it stays in the mailbox`);
           continue;
         }
+        trace("checkpoint", `uid=${message.uid} outcome=handled`);
         if (cfg.imap.deleteAfterRead) await deleteProcessedMessage(client, message.uid, log2);
         processed += 1;
       } catch (error3) {
+        trace("handler-error", `uid=${message.uid} error=${error3?.message || error3}`);
         log2(`Rescan failed to handle message UID ${message.uid}: ${error3.message}`);
       }
     }
@@ -137208,6 +137267,13 @@ var INBOUND_RETRY_MAX_MS = 5 * 6e4;
 var WATCH_RECHECK_MS = 250;
 var QUESTION_REPLY_TIMEOUT_MS = 3e4;
 var STOP_SETTLE_MS = 500;
+var DEBUG_MAX_ENTRIES = 1e3;
+var DEBUG_DETAIL_LIMIT = 1200;
+var SELF_TEST_TTL_MS = 5 * 6e4;
+var DEBUG_PROBE_HEADER = "x-opencode-debug-probe";
+var DEBUG_ECHO_HEADER = "x-opencode-debug-echo";
+var DEBUG_RESULT_HEADER = "x-opencode-debug-result";
+var DEBUG_PROGRESS_HEADER = "x-opencode-debug-progress";
 var STATE_RECORD_LIMIT = 200;
 var STATE_RECORD_TTL_MS = 24 * 60 * 60 * 1e3;
 function pruneRecords(collection, limit = STATE_RECORD_LIMIT, ttlMs = STATE_RECORD_TTL_MS) {
@@ -137415,6 +137481,69 @@ async function createBridge(ctx, cfg, options2 = {}) {
   const announcingQuestions = /* @__PURE__ */ new Set();
   let started = false;
   let lastInboundSummary = "";
+  const debugEnabled = Boolean(cfg.debug);
+  const debugEntries = [];
+  let debugSeq = 0;
+  let activeSelfTest = null;
+  const deltaIgnoredLogged = /* @__PURE__ */ new Set();
+  const deltaDebug = /* @__PURE__ */ new Map();
+  const debugSecrets = [
+    cfg.imap?.password,
+    cfg.smtp?.password,
+    cfg.pinned?.secureJoin?.auth,
+    cfg.pinned?.invite?.auth,
+    cfg.key?.passphrase,
+    cfg.key?.privateKeyArmored
+  ].map((value3) => String(value3 || "")).filter(Boolean).sort((a, b) => b.length - a.length);
+  function redactDebug(value3, maxLength = DEBUG_DETAIL_LIMIT) {
+    let text = String(value3 ?? "").replace(/-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?-----END [^-]*PRIVATE KEY-----/g, "[redacted private key]");
+    for (const secret of debugSecrets) {
+      if (secret) text = text.split(secret).join("[redacted]");
+    }
+    text = text.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, " ").replace(/\s+/g, " ").trim();
+    return text.length > maxLength ? `${text.slice(0, Math.max(0, maxLength - 1))}\u2026` : text;
+  }
+  function debug(area, event, detail = "") {
+    if (!debugEnabled) return;
+    if (debugEntries.length >= DEBUG_MAX_ENTRIES) debugEntries.shift();
+    debugEntries.push({
+      seq: ++debugSeq,
+      at: (/* @__PURE__ */ new Date()).toISOString(),
+      area: redactDebug(area, 40),
+      event: redactDebug(event, 80),
+      detail: redactDebug(detail)
+    });
+  }
+  function selfTestView() {
+    if (!activeSelfTest) return null;
+    return {
+      id: String(activeSelfTest.id || ""),
+      mode: String(activeSelfTest.mode || ""),
+      state: String(activeSelfTest.state || ""),
+      sessionID: String(activeSelfTest.sessionID || ""),
+      startedAt: Number(activeSelfTest.startedAt || 0),
+      updatedAt: Number(activeSelfTest.updatedAt || 0),
+      roundTripMs: Number(activeSelfTest.roundTripMs || 0),
+      outputs: Number(activeSelfTest.outputs || 0),
+      lastError: String(activeSelfTest.lastError || "")
+    };
+  }
+  function getDebugLog(input = {}) {
+    const after = Math.max(0, Number(input.after) || 0);
+    const requested = Number(input.limit);
+    const limit = Math.min(500, Math.max(1, Number.isFinite(requested) ? requested : 200));
+    return {
+      enabled: debugEnabled,
+      entries: debugEntries.filter((entry) => entry.seq > after).slice(-limit),
+      next: debugSeq,
+      selfTest: selfTestView()
+    };
+  }
+  function clearDebugLog() {
+    debugEntries.length = 0;
+    debugSeq = 0;
+  }
+  debug("lifecycle", "bridge-created", `address=${cfg.address} mode=${cfg.remote.mode} pinned=${cfg.pinned.contact} mailbox=${cfg.imap.mailbox}`);
   function formatInboundSummary(from, subject) {
     const cleanFrom = String(from || "").trim().toLowerCase();
     const cleanSubject = String(subject || "").replace(/[\r\n\t\x00-\x1f\x7f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 80);
@@ -137434,6 +137563,7 @@ async function createBridge(ctx, cfg, options2 = {}) {
     const summary = lastInboundSummary ? ` \xB7 ${lastInboundSummary}` : "";
     const text = `UID ${event.uid} \xB7 ${outcome}${summary} \xB7 ${(/* @__PURE__ */ new Date()).toISOString()}`;
     const key5 = event.source === "push" ? "lastPushMessage" : "lastManualFetchMessage";
+    debug("inbound", `imap-${event.source}`, `UID ${event.uid} \xB7 ${outcome}${summary}`);
     state.data.meta[key5] = text.slice(0, 500);
     void state.save().catch((error3) => log2(`Failed to save mail diagnostic: ${error3.message}`));
   }
@@ -137465,6 +137595,7 @@ async function createBridge(ctx, cfg, options2 = {}) {
   };
   async function setHandshake(patch) {
     state.data.handshake = { ...state.data.handshake, ...patch, updatedAt: Date.now() };
+    debug("trust", "handshake", JSON.stringify(patch));
     await state.save();
     onStatus(await getStatus());
   }
@@ -137723,7 +137854,8 @@ async function createBridge(ctx, cfg, options2 = {}) {
       lastQuestionWarning: String(state.data.meta.lastQuestionWarning || ""),
       lastPushMessage: String(state.data.meta.lastPushMessage || ""),
       lastManualFetchMessage: String(state.data.meta.lastManualFetchMessage || ""),
-      lastResponsePreview: String(state.data.meta.lastResponsePreview || "")
+      lastResponsePreview: String(state.data.meta.lastResponsePreview || ""),
+      debugMode: debugEnabled
     };
   }
   async function sessionFor(from) {
@@ -138106,6 +138238,7 @@ async function createBridge(ctx, cfg, options2 = {}) {
       text = result3.text;
       if (!text) {
         if (watchRecipients(sessionID, skipContacts).length) {
+          debug("watch", "recheck", `session=${sessionID} kind=${kind} reason=no-committed-text`);
           scheduleWatchRecheck(sessionID, { ...event, __watchSkipContacts: skipContacts });
         }
         return;
@@ -138125,12 +138258,16 @@ async function createBridge(ctx, cfg, options2 = {}) {
       subject = `Session finished: ${sessionID}`;
       noticeKind = "success";
     }
-    if (!watchRecipients(sessionID, skipContacts).length) return;
+    if (!watchRecipients(sessionID, skipContacts).length) {
+      debug("watch", "skipped", `session=${sessionID} kind=${kind} reason=no-recipients`);
+      return;
+    }
     if (resultIDs.length) markWatchResult(sessionID, resultIDs);
     if (kind === "failure") {
       pruneMap(lastWatchNotify);
       lastWatchNotify.set(sessionID, Date.now());
     }
+    debug("watch", "send", `session=${sessionID} kind=${kind} textChars=${text.length} recipients=${watchRecipients(sessionID, skipContacts).join(",")}`);
     await sendSessionNotice(sessionID, subject, text, noticeKind, skipContacts);
   }
   async function flushPendingWatch(sessionID, skipContacts = []) {
@@ -138158,14 +138295,16 @@ async function createBridge(ctx, cfg, options2 = {}) {
     } else if (event.type === "session.execution.succeeded" || event.type === "session.execution.failed") {
       sessionStatus.set(sessionID, "idle");
     }
-    if (!cfg.remote.watch) return;
     const kind = watchEventKind(event);
+    debug("event", "session", `type=${event.type} session=${sessionID} kind=${kind || "(none)"} status=${sessionStatus.get(sessionID) || ""}`);
+    if (!cfg.remote.watch) return;
     if (!kind) return;
     if (inFlight.has(sessionID)) {
       const previous = pendingWatch.get(sessionID);
       if (!previous || watchKindRank(kind) >= watchKindRank(watchEventKind(previous))) {
         pendingWatch.set(sessionID, event);
       }
+      debug("watch", "deferred", `session=${sessionID} kind=${kind} reason=prompt-in-flight`);
       return;
     }
     await sendWatchNotice(sessionID, event);
@@ -138182,34 +138321,75 @@ async function createBridge(ctx, cfg, options2 = {}) {
     const data = event.data || {};
     const sessionID = String(data.sessionID || "");
     const active = progress.get(sessionID);
-    if (!active || String(data.field || "text") !== "text") return;
+    if (!active || String(data.field || "text") !== "text") {
+      if (sessionID && !deltaIgnoredLogged.has(sessionID)) {
+        deltaIgnoredLogged.add(sessionID);
+        pruneSet(deltaIgnoredLogged);
+        debug("event", "delta-ignored", `session=${sessionID} reason=${active ? "non-text-field" : "no-active-prompt-buffer"}`);
+      }
+      return;
+    }
     const assistantMessageID = String(data.assistantMessageID || "");
-    if (assistantMessageID && assistantMessageID === active.userMessageID) return;
+    if (assistantMessageID && assistantMessageID === active.userMessageID) {
+      debug("event", "delta-user-echo", `session=${sessionID} assistantMessageID=${assistantMessageID}`);
+      return;
+    }
     const delta = String(data.delta || "");
     if (!delta) return;
     active.text += delta;
+    const deltaLog = deltaDebug.get(sessionID) || { at: 0, count: 0, chars: 0, preview: "" };
+    deltaLog.count += 1;
+    deltaLog.chars += delta.length;
+    if (!deltaLog.preview) deltaLog.preview = delta;
+    const nowDelta = Date.now();
+    if (!deltaLog.at || nowDelta - deltaLog.at >= 500) {
+      debug(
+        "event",
+        "delta-buffered",
+        `session=${sessionID} deltas=${deltaLog.count} +chars=${deltaLog.chars} total=${active.text.length} sent=${active.sentLength} progress=${active.sendProgress !== false} sending=${Boolean(active.sending)} preview="${responsePreview(deltaLog.preview, 80)}"`
+      );
+      deltaLog.at = nowDelta;
+      deltaLog.count = 0;
+      deltaLog.chars = 0;
+      deltaLog.preview = "";
+    }
+    pruneMap(deltaDebug);
+    deltaDebug.set(sessionID, deltaLog);
     if (active.sendProgress === false || active.sending) return;
     const configuredInterval = Number(cfg.remote.progressIntervalMs);
     const interval = Number.isFinite(configuredInterval) && configuredInterval >= 0 ? configuredInterval : 2e4;
     const now3 = Date.now();
-    if (now3 - active.lastSentAt < interval) return;
+    const elapsed = now3 - active.lastSentAt;
+    if (elapsed < interval) {
+      debug("progress", "throttled", `session=${sessionID} elapsedMs=${elapsed} intervalMs=${interval}`);
+      return;
+    }
     const cut = active.text.length;
     const chunk = active.text.slice(active.sentLength, cut).trim();
     if (!chunk) return;
     active.sending = true;
     try {
+      debug("progress", "sending", `session=${sessionID} chars=${chunk.length} total=${cut} preview="${responsePreview(chunk, 120)}"`);
+      const progressHeaders = ["X-OpenCode-Notice: progress"];
+      if (active.debugSelfTest) progressHeaders.push(`X-OpenCode-Debug-Progress: ${active.debugSelfTest}`);
       await transmit({
         to: active.from,
         sessionID,
         inReplyTo: active.inReplyTo,
         subject: active.subject,
-        headers: ["X-OpenCode-Notice: progress"],
+        headers: progressHeaders,
         text: `[Working on ${sessionID}\u2026]
 
-${chunk}`
+${chunk}`,
+        allowSelf: Boolean(active.allowSelf),
+        peerKey: active.allowSelf ? active.peerKey : ""
       });
       active.sentLength = cut;
       active.lastSentAt = Date.now();
+      debug("progress", "sent", `session=${sessionID} chars=${chunk.length} sentTotal=${active.sentLength}`);
+    } catch (error3) {
+      debug("progress", "failed", `session=${sessionID} error=${error3?.message || error3}`);
+      throw error3;
     } finally {
       active.sending = false;
     }
@@ -138217,6 +138397,9 @@ ${chunk}`
   async function handleEvent(event) {
     if (retired || controller.signal.aborted) return;
     const data = event.data || {};
+    if (event.type !== "session.text.delta") {
+      debug("event", "received", `type=${event.type} session=${data.sessionID || ""}`);
+    }
     switch (event.type) {
       case "permission.asked":
         return handlePermissionAsked(data);
@@ -138241,24 +138424,39 @@ ${chunk}`
     }
   }
   function startEvents() {
-    if (!ctx.event?.subscribe || typeof ctx.event.subscribe !== "function") return;
+    if (!ctx.event?.subscribe || typeof ctx.event.subscribe !== "function") {
+      debug("events", "unavailable", "ctx.event.subscribe is not provided by this host");
+      return;
+    }
     eventsTask = (async () => {
       let eventQueue = Promise.resolve();
+      debug("events", "subscribe", `types=${BRIDGE_WATCH_EVENTS.join(",")}`);
       for await (const event of ctx.event.subscribe({ types: BRIDGE_WATCH_EVENTS, signal: controller.signal })) {
-        const run4 = eventQueue.then(() => handleEvent(event)).catch((error3) => log2(`Event ${event.type} failed: ${error3.message}`));
+        const run4 = eventQueue.then(() => handleEvent(event)).catch((error3) => {
+          debug("events", "handler-error", `type=${event.type} error=${error3?.message || error3}`);
+          log2(`Event ${event.type} failed: ${error3.message}`);
+        });
         eventQueue = run4;
         track2(run4);
       }
+      debug("events", "stream-ended", "subscription closed");
     })();
     track2(eventsTask).catch((error3) => {
-      if (!controller.signal.aborted) log2(`Event subscription stopped: ${error3.message}`);
+      if (!controller.signal.aborted) {
+        debug("events", "subscription-error", error3?.message || String(error3));
+        log2(`Event subscription stopped: ${error3.message}`);
+      }
     });
   }
   async function learnPeer(from, autocrypt) {
-    if (!autocrypt) return { learned: false, establishedNow: false };
+    if (!autocrypt) {
+      debug("trust", "learn-peer", `from=${from} result=no-autocrypt-header`);
+      return { learned: false, establishedNow: false };
+    }
     if (cfg.pinned.fingerprint) {
       const fingerprint = await keyFingerprint(autocrypt.keydata);
       if (fingerprint !== cfg.pinned.fingerprint) {
+        debug("trust", "learn-peer-reject", `from=${from} fingerprint=${fingerprint} pinned=${cfg.pinned.fingerprint}`);
         log2(`Ignoring Autocrypt key for ${from}: fingerprint ${fingerprint} does not match pinned fingerprint`);
         await setHandshake({ lastError: `Autocrypt fingerprint ${fingerprint} did not match the pinned fingerprint` });
         return { learned: false, establishedNow: false };
@@ -138274,7 +138472,10 @@ ${chunk}`
         autocrypt: true
       };
       await state.save();
+      debug("trust", "learn-peer", `from=${from} learned=true preferEncrypt=${Boolean(autocrypt.preferEncrypt)}`);
       log2(`Learned Autocrypt key for ${from} (${autocrypt.preferEncrypt ? "mutual" : "nopreference"})`);
+    } else {
+      debug("trust", "learn-peer", `from=${from} learned=false key-unchanged`);
     }
     const establishedNow = !state.data.handshake.established;
     if (establishedNow) {
@@ -138335,7 +138536,7 @@ ${chunk}`
       log2(`Dropped an old queued reply (outbox size limit reached)`);
     }
   }
-  async function queueReply({ raw, to, messageId, sessionID, subject, encrypted, error: error3 }) {
+  async function queueReply({ raw, to, messageId, sessionID, subject, encrypted, error: error3, allowSelf = false }) {
     const createdAt = Date.now();
     const entry = {
       id: (0, import_node_crypto13.randomUUID)(),
@@ -138345,6 +138546,7 @@ ${chunk}`
       sessionID: String(sessionID || ""),
       subject: String(subject || ""),
       encrypted: Boolean(encrypted),
+      allowSelf: Boolean(allowSelf && String(to || "").toLowerCase() === cfg.address),
       attempts: 0,
       nextAt: createdAt + OUTBOX_BASE_DELAY_MS,
       lastError: String(error3?.message || error3 || "SMTP error").slice(0, 500),
@@ -138353,6 +138555,7 @@ ${chunk}`
     state.data.outbox.push(entry);
     pruneOutbox();
     await state.save();
+    debug("outbound", "queued-retry", `to=${entry.to} messageId=${entry.messageId} error=${entry.lastError}`);
     log2(`Queued reply to ${entry.to} for retry (${entry.lastError})`);
   }
   async function flushOutbox(force = false) {
@@ -138368,14 +138571,17 @@ ${chunk}`
         if (!state.data.outbox.some((candidate) => candidate?.id === entry.id)) continue;
         if (!force && Number(entry.nextAt || 0) > Date.now()) continue;
         const staleCleartext = entry.encrypted !== true && (cfg.pinned.requireEncrypted || Boolean(state.data.peers[entry.to]?.keydata) || cfg.remote.mode === "securejoin" && state.data.handshake.secureJoin?.verified);
-        if (entry.to !== cfg.pinned.contact || staleCleartext) {
+        const allowedRetry = entry.to === cfg.pinned.contact || entry.allowSelf && entry.to === cfg.address && debugEnabled;
+        if (!allowedRetry || staleCleartext) {
           state.data.outbox = state.data.outbox.filter((candidate) => candidate?.id !== entry.id);
+          debug("outbound", "discard-stale", `to=${entry.to} messageId=${entry.messageId}`);
           log2(`Discarded stale queued reply to ${entry.to}`);
           continue;
         }
         try {
           await sender.send(Buffer.from(String(entry.raw || ""), "base64"), String(entry.to || ""));
           state.data.outbox = state.data.outbox.filter((candidate) => candidate?.id !== entry.id);
+          debug("outbound", "retry-sent", `to=${entry.to} messageId=${entry.messageId} attempts=${entry.attempts || 0}`);
           try {
             await rememberSent(entry.messageId, entry.to, entry.sessionID, entry.subject);
             if (entry.sessionID) await rememberThread(entry.messageId, entry.sessionID, entry.to);
@@ -138388,6 +138594,7 @@ ${chunk}`
           entry.lastError = String(error3?.message || error3 || "SMTP error").slice(0, 500);
           const backoff = Math.min(OUTBOX_MAX_DELAY_MS, OUTBOX_BASE_DELAY_MS * 2 ** Math.min(entry.attempts - 1, 6));
           entry.nextAt = Date.now() + backoff;
+          debug("outbound", "retry-failed", `to=${entry.to} attempt=${entry.attempts} error=${entry.lastError}`);
           log2(`Queued reply retry ${entry.attempts} to ${entry.to} failed: ${entry.lastError}`);
         }
       }
@@ -138408,27 +138615,66 @@ ${chunk}`
     outboxTimer.unref?.();
     track2(flushOutbox()).catch((error3) => log2(`Outbox flush failed: ${error3.message}`));
   }
-  async function transmit({ to, text, attachments = [], inReplyTo, subject, headers = [], encrypt: encrypt2 = true, sessionID = "" }) {
+  async function transmit({
+    to,
+    text,
+    attachments = [],
+    inReplyTo,
+    subject,
+    headers = [],
+    encrypt: encrypt2 = true,
+    sessionID = "",
+    allowSelf = false,
+    peerKey = ""
+  }) {
     if (retired || controller.signal.aborted) throw new Error("Bridge is stopping");
     assertLeaseOwner();
     to = String(to || "").trim().toLowerCase();
-    if (!to || !allowed(to)) throw new Error("Refusing to send mail to a non-pinned recipient");
-    const protectedBody = await protect(buildInnerMime({ text, attachments }), to, encrypt2);
+    const selfRecipient = Boolean(allowSelf && to === cfg.address);
+    if (!to || !allowed(to) && !selfRecipient) {
+      throw new Error("Refusing to send mail to a non-pinned recipient");
+    }
     const domain = cfg.address.split("@")[1] || "localhost";
     const messageId = `${Date.now()}.${(0, import_node_crypto13.randomUUID)()}@${domain}`;
+    const date = (/* @__PURE__ */ new Date()).toUTCString();
     const baseSubject = subject || (inReplyTo ? `Re: Message from ${cfg.displayName}` : `Message from ${cfg.displayName}`);
     const finalSubject = withSessionSubject(baseSubject, sessionID);
+    const subjectHeader = encodeHeader(safeHeaderValue(finalSubject, 1e3));
+    const replyId = headerMessageId(inReplyTo);
     const receiptHeaders = cfg.remote?.readReceipts === false ? [] : [
       // RFC 8098 for ordinary mail clients; Delta Chat reads the Chat- form.
       `Disposition-Notification-To: ${cfg.address}`,
       `Chat-Disposition-Notification-To: ${cfg.address}`
     ];
+    const innerHeaders = encrypt2 ? [
+      `From: ${formatMailbox(cfg.displayName, cfg.address)}`,
+      `To: <${to}>`,
+      `Subject: ${subjectHeader}`,
+      `Date: ${date}`,
+      `Message-ID: ${headerMessageId(messageId)}`,
+      ...replyId ? [`In-Reply-To: ${replyId}`, `References: ${replyId}`] : [],
+      "Chat-Version: 1.0",
+      ...receiptHeaders,
+      ...headers
+    ] : [];
+    const protectedBody = await protect(
+      buildInnerMime({
+        text,
+        attachments,
+        headers: innerHeaders,
+        protectedHeaders: Boolean(encrypt2)
+      }),
+      to,
+      encrypt2,
+      peerKey
+    );
     const raw = buildMail({
       cfg,
       to,
       subject: finalSubject,
       inReplyTo,
       messageId,
+      date,
       publicB64: identity2.publicB64,
       contentType: protectedBody.contentType,
       body: protectedBody.body,
@@ -138440,6 +138686,11 @@ ${chunk}`
     }
     const preview = responsePreview(
       String(text || "") || (attachments.length ? `[${attachments.length} attachment(s)]` : "")
+    );
+    debug(
+      "outbound",
+      "transmit",
+      `to=${to}${sessionID ? ` session=${sessionID}` : ""} subject="${responsePreview(finalSubject, 120)}" encrypted=${encrypted} attachments=${attachments.length} chars=${String(text || "").length} bytes=${raw.length} preview="${preview}"`
     );
     if (preview && state.data.meta.lastResponsePreview !== preview) {
       state.data.meta.lastResponsePreview = preview;
@@ -138454,14 +138705,30 @@ ${chunk}`
       await sender.send(raw, to);
     } catch (error3) {
       queued = true;
-      await queueReply({ raw, to, messageId, sessionID, subject: finalSubject, encrypted, error: error3 });
+      debug("outbound", "send-error", `to=${to} messageId=${messageId} error=${error3?.message || error3}`);
+      await queueReply({
+        raw,
+        to,
+        messageId,
+        sessionID,
+        subject: finalSubject,
+        encrypted,
+        error: error3,
+        allowSelf: selfRecipient
+      });
     }
     if (!queued) {
       await rememberSent(messageId, to, sessionID, finalSubject);
       if (sessionID) await rememberThread(messageId, sessionID, to);
     }
+    debug(
+      "outbound",
+      queued ? "queued" : "sent",
+      `to=${to}${sessionID ? ` session=${sessionID}` : ""} messageId=${messageId} encrypted=${encrypted} subject="${responsePreview(finalSubject, 120)}" bytes=${raw.length}`
+    );
     const delivery = queued ? "Queued" : "Sent";
     log2(`${delivery} ${encrypted ? "encrypted" : "cleartext"} reply to ${to}${sessionID ? ` [session:${sessionID}]` : ""}`);
+    return { delivery, queued, messageId, encrypted, subject: finalSubject, bytes: raw.length, preview };
   }
   async function sendReadReceipt(to, originalMessageID) {
     if (cfg.remote?.readReceipts === false) return;
@@ -138484,21 +138751,25 @@ ${chunk}`
         `X-OpenCode-Read-Receipt: ${id2}`
       ]
     });
+    debug("receipt", "send", `to=${to} originalMessageID=${id2} bytes=${raw.length}`);
     await sender.send(raw, to, { envelopeFrom: "" });
+    debug("receipt", "sent", `to=${to} originalMessageID=${id2}`);
     log2(`Sent read receipt to ${to} for ${id2}`);
   }
   async function handleReadReceipt(from, receipt) {
     const action = String(receipt?.action || "").trim().toLowerCase();
+    const id2 = normalizeMessageId(receipt?.originalMessageID);
+    debug("receipt", "received", `from=${from} action=${action || "(blank)"} originalMessageID=${id2 || "(none)"}`);
     if (action !== "displayed") {
       log2(`Ignoring ${action} disposition notification from ${from}`);
       return;
     }
-    const id2 = normalizeMessageId(receipt?.originalMessageID);
     if (!id2) return;
     const entry = state.data.sent[id2];
     if (!entry || entry.to !== from || entry.receiptAt) return;
     entry.receiptAt = Date.now();
     await state.save();
+    debug("receipt", "confirmed", `from=${from} originalMessageID=${id2}`);
     log2(`Read receipt confirmed from ${from} for ${id2}`);
   }
   async function maybeSendWelcome(from, message, sessionID = "") {
@@ -139167,10 +139438,12 @@ Use !help for the full remote-control list.`;
       case "watch": {
         if (!cfg.remote.watch) return "Session watch is disabled in the GUI.";
         let target = sessionID;
+        let targetLabel = "";
         if (command.argument) {
           const match9 = resolveSessionRef(catalog.sessions, command.argument, orderedSessions(catalog));
           if (!match9) throw new Error(`Unknown session "${command.argument}"; use !sessions to list sessions`);
           target = match9.id;
+          if (match9.alias) targetLabel = ` (#${match9.alias})`;
         }
         if (!target) return "No session is bound. Use !watch <session> or !use <session> first.";
         state.data.watches[from] = {
@@ -139181,7 +139454,10 @@ Use !help for the full remote-control list.`;
         };
         await state.save();
         await baselineWatch(target);
-        return `Watching session ${target}. You will get an encrypted mail when it finishes, fails or asks for a decision. Use !unwatch to stop.`;
+        return {
+          sessionID: target,
+          text: `Watching session ${target}${targetLabel}. You will get an encrypted mail when it finishes, fails or asks for a decision. Replies in this thread now go to that session; use !use <session> or !default to switch. Use !unwatch to stop.`
+        };
       }
       case "unwatch": {
         delete state.data.watches[from];
@@ -139225,6 +139501,7 @@ Further replies in this subject stay in this session.`;
       pruneRecords(state.data.quarantine);
       state.data.meta.lastInboundWarning = `Quarantined message ${id2}: ${record2.lastError}`;
       await state.save();
+      debug("inbound", "quarantined", `messageId=${id2} attempts=${attempts} error=${record2.lastError}`);
       log2(`Quarantined inbound message ${id2} after ${attempts} failures: ${record2.lastError}`);
       onStatus(await getStatus());
       return "skip";
@@ -139232,13 +139509,319 @@ Further replies in this subject stay in this session.`;
     state.data.retries[id2] = record2;
     pruneRecords(state.data.retries);
     await state.save();
+    debug("inbound", "retry", `messageId=${id2} attempt=${attempts}/${INBOUND_MAX_ATTEMPTS} error=${record2.lastError}`);
     log2(`Inbound message ${id2} will be retried (${attempts}/${INBOUND_MAX_ATTEMPTS}): ${record2.lastError}`);
     return false;
+  }
+  async function runSelfTest(input = {}) {
+    assertLeaseOwner();
+    assertNotStopping();
+    if (!started) throw new Error("Start the Autocrypt bridge before running a self-test");
+    if (!debugEnabled) throw new Error("Enable Debug mode and Save & restart before running a self-test");
+    const mode = String(input.mode || "echo").toLowerCase();
+    if (!["echo", "session"].includes(mode)) throw new Error("Self-test mode must be echo or session");
+    const now3 = Date.now();
+    if (activeSelfTest && !["complete", "failed"].includes(activeSelfTest.state) && now3 - activeSelfTest.updatedAt < SELF_TEST_TTL_MS) {
+      throw new Error("A self-test is already in progress; wait for it to finish or try again later");
+    }
+    let targetSession = "";
+    if (mode === "session") {
+      const catalog = await listSessions();
+      let requested = String(input.sessionID || "").trim();
+      if (!requested) requested = String(state.data.sessions[cfg.pinned.contact] || "");
+      if (!requested) throw new Error("No session is bound for the session self-test");
+      const match9 = catalog.sessions.find((entry) => entry.id === requested) || resolveSessionRef(catalog.sessions, requested, orderedSessions(catalog));
+      if (!match9) throw new Error(`Unknown self-test session "${requested}"`);
+      targetSession = match9.id;
+    }
+    const text = String(input.text || "").trim().slice(0, 2e3) || (mode === "echo" ? "Autocrypt bridge debug loopback ping." : "Reply briefly to confirm the Autocrypt bridge debug self-test reached this session.");
+    const id2 = (0, import_node_crypto13.randomUUID)();
+    const probe = {
+      id: id2,
+      mode,
+      state: "sending",
+      sessionID: targetSession,
+      startedAt: now3,
+      updatedAt: now3,
+      roundTripMs: 0,
+      outputs: 0,
+      lastError: "",
+      text,
+      inboundSeen: false
+    };
+    activeSelfTest = probe;
+    debug("selftest", "start", `id=${id2.slice(0, 8)} mode=${mode} session=${targetSession || "(none)"} text="${responsePreview(text, 120)}"`);
+    const domain = cfg.address.split("@")[1] || "localhost";
+    const messageId = `${Date.now()}.${(0, import_node_crypto13.randomUUID)()}@${domain}`;
+    const subject = withSessionSubject(`Debug self-test (${mode}) ${id2.slice(0, 8)}`, targetSession);
+    const date = new Date(now3).toUTCString();
+    const subjectHeader = encodeHeader(safeHeaderValue(subject, 1e3));
+    const inner = buildInnerMime({
+      text: `OpenCode Autocrypt Bridge debug self-test (${mode})
+Probe: ${id2}
+
+${text}`,
+      headers: [
+        `From: ${formatMailbox(cfg.displayName, cfg.address)}`,
+        `To: <${cfg.address}>`,
+        `Subject: ${subjectHeader}`,
+        `Date: ${date}`,
+        `Message-ID: ${headerMessageId(messageId)}`,
+        "Chat-Version: 1.0",
+        `X-OpenCode-Debug-Probe: ${id2}`,
+        `X-OpenCode-Debug-Mode: ${mode}`
+      ],
+      protectedHeaders: true
+    });
+    let raw;
+    try {
+      const armored = await encryptMimeImpl(inner.entity, identity2, [identity2.publicB64]);
+      const pgp = buildPgpMime(armored);
+      raw = buildMail({
+        cfg,
+        to: cfg.address,
+        subject,
+        messageId,
+        date,
+        publicB64: identity2.publicB64,
+        contentType: pgp.contentType,
+        body: pgp.body,
+        headers: [
+          `X-OpenCode-Debug-Probe: ${id2}`,
+          `X-OpenCode-Debug-Mode: ${mode}`
+        ]
+      });
+    } catch (error3) {
+      probe.state = "failed";
+      probe.lastError = String(error3?.message || error3).slice(0, 500);
+      probe.updatedAt = Date.now();
+      debug("selftest", "encrypt-failed", `id=${id2.slice(0, 8)} ${probe.lastError}`);
+      throw new Error(`Self-test mail could not be encrypted: ${probe.lastError}`);
+    }
+    try {
+      await sender.send(raw, cfg.address);
+      probe.state = "sent";
+      probe.updatedAt = Date.now();
+      debug("selftest", "probe-sent", `id=${id2.slice(0, 8)} mode=${mode} to=${cfg.address} messageId=${messageId} bytes=${raw.length}`);
+    } catch (error3) {
+      probe.state = "failed";
+      probe.lastError = String(error3?.message || error3).slice(0, 500);
+      probe.updatedAt = Date.now();
+      debug("selftest", "send-failed", `id=${id2.slice(0, 8)} ${probe.lastError}`);
+      throw new Error(`Self-test mail could not be sent: ${probe.lastError}`);
+    }
+    return { started: true, mode, probeID: id2, sessionID: targetSession };
+  }
+  async function runEchoSelfTest(message) {
+    const probe = activeSelfTest;
+    probe.state = "echo-sending";
+    probe.updatedAt = Date.now();
+    const text = String(message.text || "").slice(0, 2e3);
+    const result3 = await transmit({
+      to: cfg.address,
+      subject: `Re: ${message.subject || "debug self-test"}`,
+      inReplyTo: message.messageId,
+      headers: [`X-OpenCode-Debug-Echo: ${probe.id}`, "X-OpenCode-Notice: debug-selftest"],
+      text: [
+        `Autocrypt bridge debug echo received ${text.length} characters.`,
+        "",
+        text
+      ].join("\n"),
+      encrypt: true,
+      allowSelf: true,
+      peerKey: identity2.publicB64
+    });
+    probe.outputs = (probe.outputs || 0) + 1;
+    probe.replyMessageId = result3?.messageId || "";
+    probe.replyAt = Date.now();
+    probe.state = "reply-sent";
+    probe.updatedAt = probe.replyAt;
+    debug("selftest", "echo-reply", `id=${probe.id.slice(0, 8)} messageId=${probe.replyMessageId} queued=${Boolean(result3?.queued)}`);
+  }
+  async function runSessionSelfTest(message) {
+    const probe = activeSelfTest;
+    const sessionID = probe.sessionID;
+    if (!sessionID) throw new Error("No session for the session self-test");
+    probe.state = "session-running";
+    probe.updatedAt = Date.now();
+    const text = probe.text || String(message.text || "");
+    const promptId = hashId(message.messageId);
+    await enqueue(sessionID, async () => {
+      const current = sessionStatus.get(sessionID);
+      const wasBusy = inFlight.has(sessionID) || current === "busy" || current === "retry";
+      inFlight.add(sessionID);
+      const finalSubject = withSessionSubject(`Re: Message from ${cfg.displayName}`, sessionID);
+      const active = {
+        from: cfg.address,
+        sessionID,
+        inReplyTo: message.messageId,
+        subject: finalSubject,
+        userMessageID: promptId,
+        sendProgress: cfg.remote.progress !== false,
+        startedAt: Date.now(),
+        lastSentAt: Date.now(),
+        text: "",
+        sentLength: 0,
+        allowSelf: true,
+        peerKey: identity2.publicB64,
+        debugSelfTest: probe.id
+      };
+      progress.set(sessionID, active);
+      try {
+        debug("selftest", "session-prompt", `id=${probe.id.slice(0, 8)} session=${sessionID} chars=${text.length} preview="${responsePreview(text, 120)}" busy=${wasBusy}`);
+        assertNotStopping();
+        const promptResult = await ctx.session.prompt({
+          sessionID,
+          id: promptId,
+          text,
+          delivery: wasBusy ? "queue" : "steer",
+          metadata: {
+            source: "autocrypt-debug-selftest",
+            from: cfg.address,
+            messageId: message.messageId,
+            sessionID
+          }
+        });
+        active.userMessageID = promptResult?.id || promptId;
+        debug("selftest", "session-accepted", `id=${probe.id.slice(0, 8)} userMessageID=${active.userMessageID} delivery=${promptResult?.delivery || ""} queued=${wasBusy || promptResult?.delivery === "queue"}`);
+        await ctx.session.wait({ sessionID });
+        debug("selftest", "session-wait-done", `id=${probe.id.slice(0, 8)} session=${sessionID}`);
+        const messages = await ctx.session.context({ sessionID });
+        const index3 = messages.findIndex((entry) => entry.id === active.userMessageID);
+        const assistantMessages = (index3 < 0 ? [] : messages.slice(index3 + 1)).filter((entry) => entry.type === "assistant" && !entry.error);
+        const replies = assistantMessages.flatMap((entry) => entry.content.filter((part) => part.type === "text").map((part) => part.text)).join("\n\n").trim();
+        const sentProgress = Boolean(active.sentLength);
+        const mailedText = active.text.slice(0, active.sentLength);
+        const finalSource = replies || active.text;
+        const remaining = unreportedRemainder(finalSource, mailedText);
+        const terminalText = remaining || (sentProgress ? `Completed in session ${sessionID}.` : "");
+        debug("selftest", "session-output", `id=${probe.id.slice(0, 8)} messages=${messages.length} assistant=${assistantMessages.length} replyChars=${replies.length} deltaChars=${active.text.length} mailedChars=${active.sentLength}`);
+        if (!terminalText) throw new Error("Session produced no assistant text for the self-test");
+        const result3 = await transmit({
+          to: cfg.address,
+          text: `[Debug self-test session ${sessionID}]
+
+${terminalText}`,
+          inReplyTo: message.messageId,
+          subject: active.subject,
+          sessionID,
+          headers: [`X-OpenCode-Debug-Result: ${probe.id}`, "X-OpenCode-Notice: debug-selftest"],
+          encrypt: true,
+          allowSelf: true,
+          peerKey: identity2.publicB64
+        });
+        probe.outputs = (probe.outputs || 0) + 1;
+        probe.replyMessageId = result3?.messageId || "";
+        probe.replyAt = Date.now();
+        probe.state = "reply-sent";
+        probe.updatedAt = probe.replyAt;
+        debug("selftest", "session-reply", `id=${probe.id.slice(0, 8)} messageId=${probe.replyMessageId} queued=${Boolean(result3?.queued)} chars=${terminalText.length}`);
+      } catch (error3) {
+        probe.state = "failed";
+        probe.lastError = String(error3?.message || error3).slice(0, 500);
+        probe.updatedAt = Date.now();
+        debug("selftest", "session-failed", `id=${probe.id.slice(0, 8)} ${probe.lastError}`);
+      } finally {
+        progress.delete(sessionID);
+        inFlight.delete(sessionID);
+        pruneMap(sessionStatus);
+        sessionStatus.set(sessionID, "idle");
+        await flushPendingWatch(sessionID, []);
+      }
+    });
+  }
+  async function handleSelfTestMail(raw) {
+    if (!debugEnabled || !activeSelfTest) return false;
+    let headers;
+    try {
+      headers = parseRawHeaders(raw);
+    } catch {
+      return false;
+    }
+    const probeHeader = String(headers.get(DEBUG_PROBE_HEADER) || "").trim();
+    const echoHeader = String(headers.get(DEBUG_ECHO_HEADER) || "").trim();
+    const resultHeader = String(headers.get(DEBUG_RESULT_HEADER) || "").trim();
+    const progressHeader = String(headers.get(DEBUG_PROGRESS_HEADER) || "").trim();
+    const probeId = probeHeader || echoHeader || resultHeader || progressHeader;
+    if (!probeId || probeId !== activeSelfTest.id) return false;
+    const outerFrom = emailFromHeader(headers.get("from"));
+    if (outerFrom !== cfg.address) {
+      debug("selftest", "reject-sender", `probe=${probeId.slice(0, 8)} from=${outerFrom || "unknown"}`);
+      return false;
+    }
+    const kind = probeHeader ? "probe" : echoHeader ? "echo" : resultHeader ? "result" : "progress";
+    if ((kind === "echo" || kind === "result") && activeSelfTest.state !== "reply-sent") {
+      debug("selftest", "ignore-reply", `probe=${probeId.slice(0, 8)} kind=${kind} state=${activeSelfTest.state}`);
+      return true;
+    }
+    if (kind === "progress" && (activeSelfTest.mode !== "session" || !["session-running", "reply-sent"].includes(activeSelfTest.state))) {
+      return true;
+    }
+    let message;
+    try {
+      message = await parseIncoming(
+        raw,
+        cfg,
+        identity2,
+        log2,
+        { fingerprint: selfFingerprint, keyB64: identity2.publicB64 },
+        identity2.publicB64,
+        { persistAttachments: false }
+      );
+    } catch (error3) {
+      debug("selftest", "parse-failed", `probe=${probeId.slice(0, 8)} kind=${kind} ${error3.message}`);
+      if (kind === "probe") {
+        activeSelfTest.state = "failed";
+        activeSelfTest.lastError = String(error3?.message || error3).slice(0, 500);
+        activeSelfTest.updatedAt = Date.now();
+      }
+      return true;
+    }
+    if (!message.encrypted || !message.signatureVerified || message.from !== cfg.address) {
+      debug("selftest", "reject-message", `probe=${probeId.slice(0, 8)} kind=${kind} encrypted=${message.encrypted} signed=${message.signatureVerified} from=${message.from}`);
+      return true;
+    }
+    if (kind === "progress") {
+      debug("selftest", "progress-received", `id=${probeId.slice(0, 8)} session=${activeSelfTest.sessionID} chars=${String(message.text || "").length} preview="${responsePreview(message.text, 120)}"`);
+      return true;
+    }
+    if (kind === "probe") {
+      if (activeSelfTest.state !== "sent") {
+        debug("selftest", "ignore-probe", `probe=${probeId.slice(0, 8)} state=${activeSelfTest.state}`);
+        return true;
+      }
+      activeSelfTest.inboundSeen = true;
+      activeSelfTest.inboundAt = Date.now();
+      activeSelfTest.inboundMessageId = message.messageId;
+      activeSelfTest.updatedAt = activeSelfTest.inboundAt;
+      debug("selftest", "probe-received", `id=${probeId.slice(0, 8)} mode=${activeSelfTest.mode} encrypted=${message.encrypted} signed=${message.signatureVerified} subject="${responsePreview(message.subject, 120)}" text="${responsePreview(message.text, 120)}"`);
+      try {
+        if (activeSelfTest.mode === "echo") await runEchoSelfTest(message);
+        else await runSessionSelfTest(message);
+      } catch (error3) {
+        activeSelfTest.state = "failed";
+        activeSelfTest.lastError = String(error3?.message || error3).slice(0, 500);
+        activeSelfTest.updatedAt = Date.now();
+        debug("selftest", "failed", `id=${probeId.slice(0, 8)} ${activeSelfTest.lastError}`);
+      }
+      return true;
+    }
+    if (kind === "echo" && activeSelfTest.mode !== "echo") return true;
+    if (kind === "result" && activeSelfTest.mode !== "session") return true;
+    activeSelfTest.state = "complete";
+    activeSelfTest.completedAt = Date.now();
+    activeSelfTest.updatedAt = activeSelfTest.completedAt;
+    activeSelfTest.roundTripMs = activeSelfTest.completedAt - activeSelfTest.startedAt;
+    activeSelfTest.outputs = Math.max(1, Number(activeSelfTest.outputs) || 0);
+    activeSelfTest.lastError = "";
+    debug("selftest", "complete", `id=${probeId.slice(0, 8)} mode=${activeSelfTest.mode} kind=${kind} roundTripMs=${activeSelfTest.roundTripMs} outputs=${activeSelfTest.outputs} replyChars=${String(message.text || "").length} preview="${responsePreview(message.text, 120)}"`);
+    return true;
   }
   async function processIncoming(raw) {
     if (leaseAttempted && !leaseHeld) return false;
     if (retired || controller.signal.aborted) return true;
     lastInboundSummary = rawInboundSummary(raw);
+    debug("inbound", "received", `bytes=${raw?.length || 0} summary="${responsePreview(lastInboundSummary, 160)}"`);
     let message;
     let promptAccepted = false;
     const done3 = async (value3 = true) => {
@@ -139250,6 +139833,12 @@ Further replies in this subject stay in this session.`;
       return value3;
     };
     try {
+      try {
+        if (await handleSelfTestMail(raw)) return done3();
+      } catch (error3) {
+        log2(`Debug self-test mail failed: ${error3.message}`);
+        return done3();
+      }
       try {
         if (await handleSecureJoinPubkey(raw)) return done3();
       } catch (error3) {
@@ -139266,16 +139855,24 @@ Further replies in this subject stay in this session.`;
           { persistAttachments: false }
         );
       } catch (error3) {
+        debug("inbound", "parse-rejected", error3.message);
         log2(`Rejected message: ${error3.message}`);
         return done3();
       }
       const from = String(message.from || "").toLowerCase();
       lastInboundSummary = formatInboundSummary(from, message.subject);
+      debug(
+        "inbound",
+        "parsed",
+        `from=${from} messageId=${message.messageId} subject="${responsePreview(message.subject, 160)}" encrypted=${Boolean(message.encrypted)} signed=${Boolean(message.signatureVerified)} receipt=${Boolean(message.wantsReceipt)} attachments=${message.attachments?.length || 0} chars=${String(message.text || "").length} preview="${responsePreview(message.text, 120)}"`
+      );
       if (!from || !allowed(from)) {
+        debug("inbound", "rejected", `from=${from || "unknown"} reason=not-pinned`);
         log2(`Ignoring message from ${from || "unknown"}`);
         return done3();
       }
       if (cfg.remote.mode === "securejoin" && state.data.handshake.secureJoin?.verified && !message.encrypted) {
+        debug("inbound", "rejected", `from=${from} reason=plaintext-after-securejoin`);
         log2(`Ignoring plaintext from ${from}: encrypted-only mode is active after SecureJoin`);
         return done3();
       }
@@ -139285,10 +139882,12 @@ Further replies in this subject stay in this session.`;
         log2(`SecureJoin confirmation failed: ${error3.message}`);
       }
       if (message.secureJoin?.step) {
+        debug("inbound", "ignored", `from=${from} reason=unaccepted-securejoin-step step=${message.secureJoin.step}`);
         log2(`Ignoring unaccepted SecureJoin step ${message.secureJoin.step}`);
         return done3();
       }
       if (cfg.remote.mode === "securejoin" && !state.data.handshake.verified) {
+        debug("inbound", "ignored", `from=${from} reason=awaiting-securejoin-verification`);
         log2(`Ignoring ${from}: waiting for SecureJoin verification`);
         return done3();
       }
@@ -139297,6 +139896,7 @@ Further replies in this subject stay in this session.`;
         return done3();
       }
       if (seenBefore(message.messageId)) {
+        debug("inbound", "duplicate", `messageId=${message.messageId}`);
         delete state.data.retries[message.messageId];
         delete state.data.quarantine[message.messageId];
         await state.save();
@@ -139304,11 +139904,17 @@ Further replies in this subject stay in this session.`;
       }
       const retry3 = state.data.retries[message.messageId];
       if (retry3 && Number(retry3.nextAt || 0) > Date.now()) {
+        debug("inbound", "retry-wait", `messageId=${message.messageId} nextAt=${new Date(Number(retry3.nextAt)).toISOString()}`);
         log2(`Waiting to retry inbound message ${message.messageId}`);
         return done3(false);
       }
       await markSeen(message.messageId);
       const command = parseSessionCommand(message.text);
+      debug(
+        "inbound",
+        command ? "command" : "prompt",
+        command ? `command=${command.command} argument="${responsePreview(command.argument, 80)}" restChars=${String(command.rest || "").length}` : `chars=${String(message.text || "").length} preview="${responsePreview(message.text, 120)}"`
+      );
       const { establishedNow } = await learnPeer(from, message.autocrypt);
       if (message.wantsReceipt) {
         try {
@@ -139336,6 +139942,11 @@ Further replies in this subject stay in this session.`;
         return done3();
       }
       const sessionID = resolution.sessionID;
+      debug(
+        "routing",
+        "resolved",
+        `messageId=${message.messageId} session=${sessionID || "(none)"} reason=${resolution.reason || ""} subjectMarker="${sessionFromSubject(message.subject)}" inReplyTo="${message.inReplyTo || ""}"`
+      );
       await rememberThread(message.messageId, sessionID, from);
       if (establishedNow && sessionID) {
         try {
@@ -139350,8 +139961,12 @@ Further replies in this subject stay in this session.`;
           return done3();
         }
         const catalog = await listSessions();
-        const text = await localCommandReply(from, message, command, catalog, sessionID, resolution);
-        await sendCommandReply(from, message, sessionID, text);
+        const local = await localCommandReply(from, message, command, catalog, sessionID, resolution);
+        const reply = local && typeof local === "object" ? local : { text: String(local ?? "") };
+        const replySessionID = reply.sessionID === void 0 ? sessionID : String(reply.sessionID || "");
+        if (replySessionID !== sessionID) await rememberThread(message.messageId, replySessionID, from);
+        debug("command", command.command, `session=${replySessionID || "(none)"} chars=${reply.text.length} preview="${responsePreview(reply.text, 120)}"`);
+        await sendCommandReply(from, message, replySessionID, reply.text);
         return done3();
       }
       if (command?.command === "use" && !command.rest) {
@@ -139397,6 +140012,11 @@ ${command.rest}`;
         progress.set(sessionID, active);
         try {
           const text = command?.rest || message.text || "(message contained no plain text)";
+          debug(
+            "session",
+            "prompt",
+            `session=${sessionID} promptId=${promptId} chars=${String(text || "").length} attachments=${files.length} busy=${wasBusy} delivery=${wasBusy ? "queue" : "steer"} preview="${responsePreview(text, 120)}"`
+          );
           assertNotStopping();
           const promptResult = await ctx.session.prompt({
             sessionID,
@@ -139417,11 +140037,17 @@ ${command.rest}`;
           promptAccepted = true;
           active.userMessageID = promptResult?.id || promptId;
           const queued = wasBusy || promptResult?.delivery === "queue";
+          debug(
+            "session",
+            "prompt-accepted",
+            `session=${sessionID} userMessageID=${active.userMessageID} delivery=${promptResult?.delivery || ""} queued=${queued}`
+          );
           if (queued) {
             await sendCommandReply(from, message, sessionID, `Session ${sessionID} is busy; your prompt was queued. You will receive one answer when it completes.`);
           }
           try {
             await ctx.session.wait({ sessionID });
+            debug("session", "wait-done", `session=${sessionID} userMessageID=${active.userMessageID}`);
             const messages = await ctx.session.context({ sessionID });
             const index3 = messages.findIndex((entry) => entry.id === active.userMessageID);
             const assistantMessages = (index3 < 0 ? [] : messages.slice(index3 + 1)).filter((entry) => entry.type === "assistant" && !entry.error);
@@ -139432,6 +140058,11 @@ ${command.rest}`;
             const remaining = unreportedRemainder(finalSource, mailedText);
             const attachments2 = await attachmentsFromSession(assistantMessages, sessionID);
             const terminalText = remaining || (sentProgress ? `Completed in session ${sessionID}.` : "");
+            debug(
+              "session",
+              "output",
+              `session=${sessionID} messages=${messages.length} assistant=${assistantMessages.length} replyChars=${replies.length} deltaChars=${active.text.length} mailedChars=${active.sentLength} remaining=${remaining.length} attachments=${attachments2.length} preview="${responsePreview(terminalText, 120)}"`
+            );
             if (terminalText || attachments2.length) {
               await transmit({
                 to: from,
@@ -139456,6 +140087,7 @@ ${command.rest}`;
       });
       return done3();
     } catch (error3) {
+      debug("inbound", "failed", `messageId=${message?.messageId || ""} promptAccepted=${promptAccepted} error=${error3?.message || error3}`);
       if (message?.messageId && !promptAccepted) await unmarkSeen(message.messageId);
       log2(`Inbound mail failed: ${error3.message}`);
       if (!message || promptAccepted) return done3();
@@ -139465,7 +140097,15 @@ ${command.rest}`;
   async function rescanInbox() {
     assertLeaseOwner();
     const rescan = options2.rescanMailbox || rescanMailbox;
-    const result3 = await rescan(cfg, store, handle, log2, controller.signal);
+    const result3 = await rescan(
+      cfg,
+      store,
+      handle,
+      log2,
+      controller.signal,
+      void 0,
+      (event, detail) => debug("imap-rescan", event, detail)
+    );
     log2(`Rescanned ${result3.total} mailbox message(s); handled ${result3.processed}`);
     onStatus(await getStatus());
     return getStatus();
@@ -139629,7 +140269,8 @@ ${command.rest}`;
       controller.signal,
       log2,
       void 0,
-      recordMailDiagnostic
+      recordMailDiagnostic,
+      (event, detail) => debug("imap", event, detail)
     ));
     Promise.resolve(imapTask).catch((error3) => {
       if (!controller.signal.aborted) log2(`Mail loop stopped: ${error3.message}`);
@@ -139684,6 +140325,9 @@ ${command.rest}`;
     bindSession,
     createAndBindSession,
     sendFile,
+    getDebugLog,
+    clearDebugLog,
+    runSelfTest,
     getIdentity: () => identity2
   };
 }
@@ -139886,6 +140530,10 @@ function loadConfig(options2 = {}, env = process.env) {
       ))
     },
     attachmentDir: import_node_path6.default.resolve(String(get7("attachmentDir", "AC_ATTACHMENT_DIR", import_node_path6.default.join(".opencode", "autocrypt-attachments")))),
+    // Local-only tracing and loopback self-tests. Debug never changes mail
+    // routing or trust; probes are only accepted for one-time nonces created by
+    // this running bridge and addressed from the bridge's own account.
+    debug: boolean2(get7("debugMode", "AC_DEBUG"), false),
     key: {
       privateKeyArmored: String(get7("privateKeyArmored", "AC_PRIVATE_KEY", "")),
       privateKeyFile: String(get7("privateKeyFile", "AC_PRIVATE_KEY_FILE", "")),
@@ -139963,7 +140611,8 @@ var SETTING_SPECS = {
   emailWatch: spec("boolean", true),
   emailReadReceipts: spec("boolean", true),
   emailProgress: spec("boolean", true),
-  emailProgressIntervalMs: spec("number", 2e4)
+  emailProgressIntervalMs: spec("number", 2e4),
+  debugMode: spec("boolean", false)
 };
 var SETTING_KEYS = Object.keys(SETTING_SPECS);
 var SECRET_KEYS = /* @__PURE__ */ new Set([
@@ -140122,7 +140771,59 @@ var statusOutput = {
     lastQuestionWarning: { type: "string" },
     lastPushMessage: { type: "string" },
     lastManualFetchMessage: { type: "string" },
-    lastResponsePreview: { type: "string" }
+    lastResponsePreview: { type: "string" },
+    debugMode: { type: "boolean" }
+  },
+  additionalProperties: false
+};
+var debugEntrySchema = {
+  type: "object",
+  properties: {
+    seq: { type: "number" },
+    at: { type: "string" },
+    area: { type: "string" },
+    event: { type: "string" },
+    detail: { type: "string" }
+  },
+  additionalProperties: false
+};
+var debugSelfTestSchema = {
+  type: "object",
+  properties: {
+    id: { type: "string" },
+    mode: { type: "string" },
+    state: { type: "string" },
+    sessionID: { type: "string" },
+    startedAt: { type: "number" },
+    updatedAt: { type: "number" },
+    roundTripMs: { type: "number" },
+    outputs: { type: "number" },
+    lastError: { type: "string" }
+  },
+  additionalProperties: false
+};
+var debugOutput = {
+  type: "object",
+  properties: {
+    enabled: { type: "boolean" },
+    entries: { type: "array", items: debugEntrySchema },
+    next: { type: "number" },
+    selfTest: {
+      anyOf: [
+        { type: "null" },
+        debugSelfTestSchema
+      ]
+    }
+  },
+  additionalProperties: false
+};
+var selfTestOutput = {
+  type: "object",
+  properties: {
+    started: { type: "boolean" },
+    mode: { type: "string" },
+    probeID: { type: "string" },
+    sessionID: { type: "string" }
   },
   additionalProperties: false
 };
@@ -140315,6 +141016,33 @@ var BridgeRpc = rpc_exports.define({
         additionalProperties: false
       },
       output: ackOutput
+    },
+    getDebugLog: {
+      input: {
+        type: "object",
+        properties: {
+          after: { type: "number" },
+          limit: { type: "number" }
+        },
+        additionalProperties: false
+      },
+      output: debugOutput
+    },
+    clearDebugLog: {
+      input: emptyInput,
+      output: ackOutput
+    },
+    runSelfTest: {
+      input: {
+        type: "object",
+        properties: {
+          mode: { type: "string", enum: ["echo", "session"] },
+          sessionID: { type: "string" },
+          text: { type: "string" }
+        },
+        additionalProperties: false
+      },
+      output: selfTestOutput
     }
   },
   events: {
@@ -140331,7 +141059,7 @@ var BridgeRpc = rpc_exports.define({
 });
 
 // src/index.js
-var PLUGIN_VERSION = "0.5.41";
+var PLUGIN_VERSION = "0.5.42";
 var STORAGE_KEY = "autocrypt.settings";
 var RUNTIME_KEY = Symbol.for("opencode-autocrypt-bridge.runtime");
 function explicitSecret(input, key5) {
@@ -140413,6 +141141,7 @@ async function setupInstance(ctx, slot) {
     lastPushMessage: "",
     lastManualFetchMessage: "",
     lastResponsePreview: "",
+    debugMode: false,
     ...status,
     configured: Boolean(current?.cfg)
   });
@@ -140605,6 +141334,20 @@ async function setupInstance(ctx, slot) {
         error: String(input.error || "")
       });
       return { accepted: true };
+    },
+    getDebugLog: async (input = {}) => {
+      if (!slot.runtime?.bridge) {
+        return { enabled: false, entries: [], next: 0, selfTest: null };
+      }
+      return slot.runtime.bridge.getDebugLog(input);
+    },
+    clearDebugLog: async () => {
+      if (slot.runtime?.bridge) slot.runtime.bridge.clearDebugLog();
+      return { accepted: true };
+    },
+    runSelfTest: async (input = {}) => {
+      if (!slot.runtime?.bridge) throw new Error("Autocrypt Bridge is not configured");
+      return slot.runtime.bridge.runSelfTest(input);
     }
   });
   if (slot.token !== token2) {

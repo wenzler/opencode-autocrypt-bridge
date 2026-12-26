@@ -18,6 +18,15 @@ export function safeHeaderValue(value, maxLength = 512) {
     .slice(0, maxLength)
 }
 
+/** Format a display name and address as one safe RFC 5322 mailbox header value. */
+export function formatMailbox(name, address) {
+  const cleanName = safeHeaderValue(name, 120).replace(/["\\]/g, '')
+  const cleanAddress = safeHeaderValue(address, 320)
+  if (!cleanName) return `<${cleanAddress}>`
+  const encodedName = /^[\x20-\x7e]*$/.test(cleanName) ? `"${cleanName}"` : encodeHeader(cleanName)
+  return `${encodedName} <${cleanAddress}>`
+}
+
 /** Validate an extra header line; return '' for anything malformed. */
 export function safeHeaderLine(value) {
   const text = String(value ?? '').replace(/[\r\n\x00-\x1f\x7f]/g, ' ')
@@ -90,11 +99,19 @@ function attachmentPart(attachment) {
 }
 
 /** Build the inner MIME entity that is sent in the clear or encrypted as PGP/MIME. */
-export function buildInnerMime({ text, attachments = [], headers: extraHeaders = [] }) {
+export function buildInnerMime({
+  text,
+  attachments = [],
+  headers: extraHeaders = [],
+  protectedHeaders = false,
+}) {
   const boundary = `opencode-${randomUUID()}`
   const parts = [textPart(text), ...attachments.map(attachmentPart)]
   const body = parts.map((part) => `--${boundary}${CRLF}${part}${CRLF}`).join('') + `--${boundary}--${CRLF}`
-  const contentType = `multipart/mixed; boundary="${boundary}"`
+  // Delta Chat reads routing/chat metadata only from protected inner headers on
+  // encrypted mail; the standard parameter also marks them for other clients.
+  const protection = protectedHeaders ? '; protected-headers="v1"; hp="cipher"' : ''
+  const contentType = `multipart/mixed; boundary="${boundary}"${protection}`
   const headers = [
     ...extraHeaders.map(safeHeaderLine).filter(Boolean),
     `MIME-Version: 1.0`,
@@ -183,17 +200,16 @@ export function buildMail({
   headers = [],
   from,
   autocryptAddress,
+  date,
 }) {
-  const name = safeHeaderValue(cfg.displayName, 120).replace(/"/g, '')
-  const fromName = /^[\x20-\x7e]*$/.test(name) ? `"${name}"` : encodeHeader(name)
-  const fromAddress = safeHeaderValue(from || `${fromName} <${safeHeaderValue(cfg.address, 320)}>`, 320)
+  const fromAddress = safeHeaderValue(from || formatMailbox(cfg.displayName, cfg.address), 320)
   const toAddress = safeHeaderValue(to, 320)
   const replyId = headerMessageId(inReplyTo)
   const headerLines = [
     `From: ${fromAddress}`,
     `To: <${toAddress}>`,
-    `Subject: ${encodeHeader(subject)}`,
-    `Date: ${new Date().toUTCString()}`,
+    `Subject: ${encodeHeader(safeHeaderValue(subject, 1000))}`,
+    `Date: ${date || new Date().toUTCString()}`,
     `Message-ID: ${headerMessageId(messageId)}`,
     ...(replyId ? [`In-Reply-To: ${replyId}`, `References: ${replyId}`] : []),
     ...(publicB64

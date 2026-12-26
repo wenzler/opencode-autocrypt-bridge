@@ -103,17 +103,28 @@ export async function startImap(
   log,
   clientFactory = (options) => new ImapFlow(options),
   onDiagnostic = () => {},
+  onDebug = () => {},
 ) {
+  const trace = (event, detail) => {
+    try {
+      onDebug(event, detail)
+    } catch {}
+  }
   let failures = 0
   while (!signal.aborted) {
+    trace('connect', `host=${cfg.imap.host}:${cfg.imap.port} user=${cfg.imap.user} mailbox=${cfg.imap.mailbox}`)
     const client = clientFactory(imapOptions(cfg, cfg.imap.password))
     // "push" is set only when the server announced new mail during IDLE;
     // every other reconciliation wake-up (IDLE timeout, no-IDLE fallback) is
     // an interval poll. Startup and reconnect fetches are unlabelled.
     let fetchSource = ''
     let pushReceived = false
-    client.on('error', () => log('IMAP connection error; reconnecting'))
-    client.on('exists', () => {
+    client.on('error', (error) => {
+      trace('error', error?.message || 'IMAP connection error; reconnecting')
+      log('IMAP connection error; reconnecting')
+    })
+    client.on('exists', (data) => {
+      trace('exists', `idling=${Boolean(client.idling)} count=${data?.count ?? ''}`)
       if (client.idling) {
         pushReceived = true
         void client.noop().catch(() => {})
@@ -130,21 +141,32 @@ export async function startImap(
         if (!mailbox) throw new Error('IMAP mailbox unavailable')
         const validity = String(mailbox.uidValidity)
         const start = checkpointStart(store, cfg.imap.mailbox, validity, mailbox.uidNext)
+        trace(
+          'mailbox',
+          `mailbox=${cfg.imap.mailbox} uidValidity=${validity} uidNext=${mailbox.uidNext} existing=${mailbox.exists} `
+            + `fetchFromUid=${start} source=${fetchSource || 'startup'}`,
+        )
         if (mailbox.exists > 0) {
           const metadata = []
           for await (const message of client.fetch(`${start}:*`, { uid: true, size: true }, { uid: true })) {
             if (message.uid >= start) metadata.push({ uid: message.uid, size: message.size ?? Infinity })
           }
           metadata.sort((a, b) => a.uid - b.uid)
+          if (metadata.length) {
+            trace('fetch-list', `source=${fetchSource || 'startup'} fromUid=${start} count=${metadata.length} uids=${metadata.slice(0, 20).map((m) => m.uid).join(',')}`)
+          }
           for (const message of metadata) {
             if (signal.aborted) break
             const key = checkpointKey(cfg.imap.mailbox)
+            const source = fetchSource || 'startup'
             if (message.size > cfg.maxMessageBytes) {
               store.set(key, { validity, uid: message.uid })
+              trace('fetch-skip', `uid=${message.uid} source=${source} reason=oversized bytes=${message.size}`)
               continue
             }
             const fetched = await client.fetchOne(message.uid, { source: true }, { uid: true })
             if (fetched?.source) {
+              trace('fetch', `uid=${message.uid} source=${source} bytes=${fetched.source.length}`)
               try {
                 // `false` means retry: keep the checkpoint behind this UID.
                 // `'skip'` means quarantine: advance the checkpoint but leave
@@ -157,14 +179,18 @@ export async function startImap(
                 }
                 if (result === 'skip') {
                   store.set(key, { validity, uid: message.uid })
+                  trace('checkpoint', `uid=${message.uid} outcome=quarantined`)
                   log(`Inbound message UID ${message.uid} was quarantined`)
                 } else if (result !== false) {
                   store.set(key, { validity, uid: message.uid })
+                  trace('checkpoint', `uid=${message.uid} outcome=handled`)
                   if (cfg.imap.deleteAfterRead) await deleteProcessedMessage(client, message.uid, log)
                 } else {
+                  trace('checkpoint', `uid=${message.uid} outcome=retry`)
                   log(`Inbound message UID ${message.uid} will be retried`)
                 }
               } catch (error) {
+                trace('handler-error', `uid=${message.uid} error=${error?.message || error}`)
                 log(`Failed to handle message UID ${message.uid}: ${error.message}`)
               }
             }
@@ -172,6 +198,7 @@ export async function startImap(
         }
         if (client.capabilities.has('IDLE')) {
           pushReceived = false
+          trace('idle', `timeoutMs=${cfg.imap.pollIntervalMs}`)
           const idle = client.idle()
           const wake = new AbortController()
           const stopWake = () => wake.abort()
@@ -185,13 +212,16 @@ export async function startImap(
             signal.removeEventListener('abort', stopWake)
           }
           fetchSource = pushReceived ? 'push' : 'poll'
+          trace('wake', `source=${fetchSource} pushReceived=${pushReceived}`)
         } else {
+          trace('no-idle', `pollIntervalMs=${cfg.imap.pollIntervalMs}`)
           await sleep(cfg.imap.pollIntervalMs, signal)
           if (!signal.aborted) await client.noop()
           fetchSource = 'poll'
         }
       }
     } catch (error) {
+      trace('loop-error', error?.message || String(error))
       if (!signal.aborted) log(`IMAP loop error: ${error.message}`)
     } finally {
       signal.removeEventListener('abort', abort)
@@ -201,11 +231,26 @@ export async function startImap(
       await sleep(Math.min(60_000, 1_000 * 2 ** Math.min(failures++, 6)), signal)
     }
   }
+  trace('stopped', 'IMAP loop stopped')
   log('IMAP loop stopped')
 }
 
 /** Re-read messages already in the mailbox without rewinding the live IDLE loop. */
-export async function rescanMailbox(cfg, store, onMessage, log, signal = new AbortController().signal, clientFactory = (options) => new ImapFlow(options)) {
+export async function rescanMailbox(
+  cfg,
+  store,
+  onMessage,
+  log,
+  signal = new AbortController().signal,
+  clientFactory = (options) => new ImapFlow(options),
+  onDebug = () => {},
+) {
+  const trace = (event, detail) => {
+    try {
+      onDebug(event, detail)
+    } catch {}
+  }
+  trace('connect', `host=${cfg.imap.host}:${cfg.imap.port} user=${cfg.imap.user} mailbox=${cfg.imap.mailbox}`)
   const client = clientFactory(imapOptions(cfg, cfg.imap.password))
   const abort = () => client.close()
   signal.addEventListener('abort', abort, { once: true })
@@ -216,24 +261,29 @@ export async function rescanMailbox(cfg, store, onMessage, log, signal = new Abo
     if (!mailbox) throw new Error('IMAP mailbox unavailable')
     const validity = String(mailbox.uidValidity)
     const checkpoint = checkpointKey(cfg.imap.mailbox)
+    trace('mailbox', `mailbox=${cfg.imap.mailbox} uidValidity=${validity} uidNext=${mailbox.uidNext} existing=${mailbox.exists} source=rescan`)
     const metadata = []
     for await (const message of client.fetch('1:*', { uid: true, size: true }, { uid: true })) {
       if (signal.aborted) break
       if (message.uid) metadata.push({ uid: message.uid, size: message.size ?? Infinity })
     }
     metadata.sort((a, b) => a.uid - b.uid)
+    trace('fetch-list', `source=rescan count=${metadata.length} uids=${metadata.slice(-20).map((m) => m.uid).join(',')}`)
     let processed = 0
     for (const message of metadata) {
       if (signal.aborted) break
       if (message.size > cfg.maxMessageBytes) {
+        trace('fetch-skip', `uid=${message.uid} source=rescan reason=oversized bytes=${message.size}`)
         log(`Rescan skipped oversized message UID ${message.uid}`)
         continue
       }
       const fetched = await client.fetchOne(message.uid, { source: true }, { uid: true })
       if (!fetched?.source) continue
+      trace('fetch', `uid=${message.uid} source=rescan bytes=${fetched.source.length}`)
       try {
         const result = await onMessage(fetched.source)
         if (result === false) {
+          trace('checkpoint', `uid=${message.uid} outcome=retry`)
           log(`Rescan will retry message UID ${message.uid}`)
           continue
         }
@@ -241,12 +291,15 @@ export async function rescanMailbox(cfg, store, onMessage, log, signal = new Abo
         const previousUid = current && current.validity === validity ? Number(current.uid) || 0 : 0
         store.set(checkpoint, { validity, uid: Math.max(previousUid, message.uid) })
         if (result === 'skip') {
+          trace('checkpoint', `uid=${message.uid} outcome=quarantined`)
           log(`Rescan quarantined message UID ${message.uid}; it stays in the mailbox`)
           continue
         }
+        trace('checkpoint', `uid=${message.uid} outcome=handled`)
         if (cfg.imap.deleteAfterRead) await deleteProcessedMessage(client, message.uid, log)
         processed += 1
       } catch (error) {
+        trace('handler-error', `uid=${message.uid} error=${error?.message || error}`)
         log(`Rescan failed to handle message UID ${message.uid}: ${error.message}`)
       }
     }

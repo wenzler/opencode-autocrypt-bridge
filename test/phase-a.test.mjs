@@ -402,7 +402,7 @@ test('an unconfirmed GUI question answer times out, asks for retry, and accepts 
   const bridge = await createBridge(h.ctx, h.cfg, {
     sender: h.sender,
     log: () => {},
-    questionReplyTimeoutMs: 25,
+    questionReplyTimeoutMs: 60,
     onQuestionAnswer: async (input) => { answers.push(input) },
   })
   await bridge.process(contactMail(contact))
@@ -425,7 +425,7 @@ test('an unconfirmed GUI question answer times out, asks for retry, and accepts 
     text: `!answer ${code} 1`,
   }))
   assert.equal(answers.length, 1)
-  await new Promise((resolve) => setTimeout(resolve, 70))
+  await new Promise((resolve) => setTimeout(resolve, 150))
 
   let headers = h.sent.map((entry) => parseRawHeaders(entry.raw))
   assert.equal(headers.filter((entry) => entry.get('x-opencode-command') === 'error').length, 1)

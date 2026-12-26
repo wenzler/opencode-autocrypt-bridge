@@ -222,6 +222,10 @@ export function loadConfig(options = {}, env = process.env) {
       )),
     },
     attachmentDir: path.resolve(String(get('attachmentDir', 'AC_ATTACHMENT_DIR', path.join('.opencode', 'autocrypt-attachments')))),
+    // Local-only tracing and loopback self-tests. Debug never changes mail
+    // routing or trust; probes are only accepted for one-time nonces created by
+    // this running bridge and addressed from the bridge's own account.
+    debug: boolean(get('debugMode', 'AC_DEBUG'), false),
     key: {
       privateKeyArmored: String(get('privateKeyArmored', 'AC_PRIVATE_KEY', '')),
       privateKeyFile: String(get('privateKeyFile', 'AC_PRIVATE_KEY_FILE', '')),

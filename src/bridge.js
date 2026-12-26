@@ -35,10 +35,14 @@ import {
   buildPgpMime,
   buildReadReceiptMime,
   contentTypeOf,
+  encodeHeader,
   extractArmored,
+  formatMailbox,
+  headerMessageId,
   headerValues,
   parseRawHeaders,
   safeFilename,
+  safeHeaderValue,
 } from './mime.js'
 import { autocryptGossipHeader, autocryptHeader, parseAutocryptHeader } from './headers.js'
 import {
@@ -137,6 +141,13 @@ const INBOUND_RETRY_MAX_MS = 5 * 60_000
 const WATCH_RECHECK_MS = 250
 const QUESTION_REPLY_TIMEOUT_MS = 30_000
 const STOP_SETTLE_MS = 500
+const DEBUG_MAX_ENTRIES = 1_000
+const DEBUG_DETAIL_LIMIT = 1_200
+const SELF_TEST_TTL_MS = 5 * 60_000
+const DEBUG_PROBE_HEADER = 'x-opencode-debug-probe'
+const DEBUG_ECHO_HEADER = 'x-opencode-debug-echo'
+const DEBUG_RESULT_HEADER = 'x-opencode-debug-result'
+const DEBUG_PROGRESS_HEADER = 'x-opencode-debug-progress'
 
 const STATE_RECORD_LIMIT = 200
 const STATE_RECORD_TTL_MS = 24 * 60 * 60 * 1000
@@ -373,6 +384,81 @@ export async function createBridge(ctx, cfg, options = {}) {
   const announcingQuestions = new Set()
   let started = false
   let lastInboundSummary = ''
+  const debugEnabled = Boolean(cfg.debug)
+  const debugEntries = []
+  let debugSeq = 0
+  let activeSelfTest = null
+  const deltaIgnoredLogged = new Set()
+  const deltaDebug = new Map()
+  // Credentials must never reach the debug log even if a message body or an
+  // error string happens to contain one of them.
+  const debugSecrets = [
+    cfg.imap?.password,
+    cfg.smtp?.password,
+    cfg.pinned?.secureJoin?.auth,
+    cfg.pinned?.invite?.auth,
+    cfg.key?.passphrase,
+    cfg.key?.privateKeyArmored,
+  ].map((value) => String(value || '')).filter(Boolean).sort((a, b) => b.length - a.length)
+
+  function redactDebug(value, maxLength = DEBUG_DETAIL_LIMIT) {
+    let text = String(value ?? '')
+      .replace(/-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?-----END [^-]*PRIVATE KEY-----/g, '[redacted private key]')
+    for (const secret of debugSecrets) {
+      if (secret) text = text.split(secret).join('[redacted]')
+    }
+    text = text
+      .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+    return text.length > maxLength ? `${text.slice(0, Math.max(0, maxLength - 1))}…` : text
+  }
+
+  function debug(area, event, detail = '') {
+    if (!debugEnabled) return
+    if (debugEntries.length >= DEBUG_MAX_ENTRIES) debugEntries.shift()
+    debugEntries.push({
+      seq: ++debugSeq,
+      at: new Date().toISOString(),
+      area: redactDebug(area, 40),
+      event: redactDebug(event, 80),
+      detail: redactDebug(detail),
+    })
+  }
+
+  function selfTestView() {
+    if (!activeSelfTest) return null
+    return {
+      id: String(activeSelfTest.id || ''),
+      mode: String(activeSelfTest.mode || ''),
+      state: String(activeSelfTest.state || ''),
+      sessionID: String(activeSelfTest.sessionID || ''),
+      startedAt: Number(activeSelfTest.startedAt || 0),
+      updatedAt: Number(activeSelfTest.updatedAt || 0),
+      roundTripMs: Number(activeSelfTest.roundTripMs || 0),
+      outputs: Number(activeSelfTest.outputs || 0),
+      lastError: String(activeSelfTest.lastError || ''),
+    }
+  }
+
+  function getDebugLog(input = {}) {
+    const after = Math.max(0, Number(input.after) || 0)
+    const requested = Number(input.limit)
+    const limit = Math.min(500, Math.max(1, Number.isFinite(requested) ? requested : 200))
+    return {
+      enabled: debugEnabled,
+      entries: debugEntries.filter((entry) => entry.seq > after).slice(-limit),
+      next: debugSeq,
+      selfTest: selfTestView(),
+    }
+  }
+
+  function clearDebugLog() {
+    debugEntries.length = 0
+    debugSeq = 0
+  }
+
+  debug('lifecycle', 'bridge-created', `address=${cfg.address} mode=${cfg.remote.mode} pinned=${cfg.pinned.contact} mailbox=${cfg.imap.mailbox}`)
 
   function formatInboundSummary(from, subject) {
     const cleanFrom = String(from || '').trim().toLowerCase()
@@ -401,6 +487,7 @@ export async function createBridge(ctx, cfg, options = {}) {
     const summary = lastInboundSummary ? ` · ${lastInboundSummary}` : ''
     const text = `UID ${event.uid} · ${outcome}${summary} · ${new Date().toISOString()}`
     const key = event.source === 'push' ? 'lastPushMessage' : 'lastManualFetchMessage'
+    debug('inbound', `imap-${event.source}`, `UID ${event.uid} · ${outcome}${summary}`)
     state.data.meta[key] = text.slice(0, 500)
     void state.save().catch((error) => log(`Failed to save mail diagnostic: ${error.message}`))
   }
@@ -438,6 +525,7 @@ export async function createBridge(ctx, cfg, options = {}) {
 
   async function setHandshake(patch) {
     state.data.handshake = { ...state.data.handshake, ...patch, updatedAt: Date.now() }
+    debug('trust', 'handshake', JSON.stringify(patch))
     await state.save()
     onStatus(await getStatus())
   }
@@ -734,6 +822,7 @@ export async function createBridge(ctx, cfg, options = {}) {
       lastPushMessage: String(state.data.meta.lastPushMessage || ''),
       lastManualFetchMessage: String(state.data.meta.lastManualFetchMessage || ''),
       lastResponsePreview: String(state.data.meta.lastResponsePreview || ''),
+      debugMode: debugEnabled,
     }
   }
 
@@ -1163,6 +1252,7 @@ export async function createBridge(ctx, cfg, options = {}) {
       text = result.text
       if (!text) {
         if (watchRecipients(sessionID, skipContacts).length) {
+          debug('watch', 'recheck', `session=${sessionID} kind=${kind} reason=no-committed-text`)
           scheduleWatchRecheck(sessionID, { ...event, __watchSkipContacts: skipContacts })
         }
         return
@@ -1182,12 +1272,16 @@ export async function createBridge(ctx, cfg, options = {}) {
       subject = `Session finished: ${sessionID}`
       noticeKind = 'success'
     }
-    if (!watchRecipients(sessionID, skipContacts).length) return
+    if (!watchRecipients(sessionID, skipContacts).length) {
+      debug('watch', 'skipped', `session=${sessionID} kind=${kind} reason=no-recipients`)
+      return
+    }
     if (resultIDs.length) markWatchResult(sessionID, resultIDs)
     if (kind === 'failure') {
       pruneMap(lastWatchNotify)
       lastWatchNotify.set(sessionID, Date.now())
     }
+    debug('watch', 'send', `session=${sessionID} kind=${kind} textChars=${text.length} recipients=${watchRecipients(sessionID, skipContacts).join(',')}`)
     await sendSessionNotice(sessionID, subject, text, noticeKind, skipContacts)
   }
 
@@ -1218,14 +1312,16 @@ export async function createBridge(ctx, cfg, options = {}) {
     } else if (event.type === 'session.execution.succeeded' || event.type === 'session.execution.failed') {
       sessionStatus.set(sessionID, 'idle')
     }
-    if (!cfg.remote.watch) return
     const kind = watchEventKind(event)
+    debug('event', 'session', `type=${event.type} session=${sessionID} kind=${kind || '(none)'} status=${sessionStatus.get(sessionID) || ''}`)
+    if (!cfg.remote.watch) return
     if (!kind) return
     if (inFlight.has(sessionID)) {
       const previous = pendingWatch.get(sessionID)
       if (!previous || watchKindRank(kind) >= watchKindRank(watchEventKind(previous))) {
         pendingWatch.set(sessionID, event)
       }
+      debug('watch', 'deferred', `session=${sessionID} kind=${kind} reason=prompt-in-flight`)
       return
     }
     await sendWatchNotice(sessionID, event)
@@ -1246,15 +1342,46 @@ export async function createBridge(ctx, cfg, options = {}) {
     const data = event.data || {}
     const sessionID = String(data.sessionID || '')
     const active = progress.get(sessionID)
-    if (!active || String(data.field || 'text') !== 'text') return
+    if (!active || String(data.field || 'text') !== 'text') {
+      if (sessionID && !deltaIgnoredLogged.has(sessionID)) {
+        deltaIgnoredLogged.add(sessionID)
+        pruneSet(deltaIgnoredLogged)
+        debug('event', 'delta-ignored', `session=${sessionID} reason=${active ? 'non-text-field' : 'no-active-prompt-buffer'}`)
+      }
+      return
+    }
     // Deltas are ephemeral and may be emitted before prompt() resolves. The
     // per-run buffer is now installed before prompt(), so only the message-ID
     // guard is needed to reject echoes of the inbound user message.
     const assistantMessageID = String(data.assistantMessageID || '')
-    if (assistantMessageID && assistantMessageID === active.userMessageID) return
+    if (assistantMessageID && assistantMessageID === active.userMessageID) {
+      debug('event', 'delta-user-echo', `session=${sessionID} assistantMessageID=${assistantMessageID}`)
+      return
+    }
     const delta = String(data.delta || '')
     if (!delta) return
     active.text += delta
+    // Aggregate high-frequency deltas so streaming cannot flush the ring
+    // buffer or flood the live viewer.
+    const deltaLog = deltaDebug.get(sessionID) || { at: 0, count: 0, chars: 0, preview: '' }
+    deltaLog.count += 1
+    deltaLog.chars += delta.length
+    if (!deltaLog.preview) deltaLog.preview = delta
+    const nowDelta = Date.now()
+    if (!deltaLog.at || nowDelta - deltaLog.at >= 500) {
+      debug(
+        'event',
+        'delta-buffered',
+        `session=${sessionID} deltas=${deltaLog.count} +chars=${deltaLog.chars} total=${active.text.length} sent=${active.sentLength} `
+          + `progress=${active.sendProgress !== false} sending=${Boolean(active.sending)} preview="${responsePreview(deltaLog.preview, 80)}"`,
+      )
+      deltaLog.at = nowDelta
+      deltaLog.count = 0
+      deltaLog.chars = 0
+      deltaLog.preview = ''
+    }
+    pruneMap(deltaDebug)
+    deltaDebug.set(sessionID, deltaLog)
     // With progressive mail disabled the buffer still feeds the final mail,
     // but no working mail is emitted.
     if (active.sendProgress === false || active.sending) return
@@ -1263,22 +1390,35 @@ export async function createBridge(ctx, cfg, options = {}) {
       ? configuredInterval
       : 20_000
     const now = Date.now()
-    if (now - active.lastSentAt < interval) return
+    const elapsed = now - active.lastSentAt
+    if (elapsed < interval) {
+      debug('progress', 'throttled', `session=${sessionID} elapsedMs=${elapsed} intervalMs=${interval}`)
+      return
+    }
     const cut = active.text.length
     const chunk = active.text.slice(active.sentLength, cut).trim()
     if (!chunk) return
     active.sending = true
     try {
+      debug('progress', 'sending', `session=${sessionID} chars=${chunk.length} total=${cut} preview="${responsePreview(chunk, 120)}"`)
+      const progressHeaders = ['X-OpenCode-Notice: progress']
+      if (active.debugSelfTest) progressHeaders.push(`X-OpenCode-Debug-Progress: ${active.debugSelfTest}`)
       await transmit({
         to: active.from,
         sessionID,
         inReplyTo: active.inReplyTo,
         subject: active.subject,
-        headers: ['X-OpenCode-Notice: progress'],
+        headers: progressHeaders,
         text: `[Working on ${sessionID}…]\n\n${chunk}`,
+        allowSelf: Boolean(active.allowSelf),
+        peerKey: active.allowSelf ? active.peerKey : '',
       })
       active.sentLength = cut
       active.lastSentAt = Date.now()
+      debug('progress', 'sent', `session=${sessionID} chars=${chunk.length} sentTotal=${active.sentLength}`)
+    } catch (error) {
+      debug('progress', 'failed', `session=${sessionID} error=${error?.message || error}`)
+      throw error
     } finally {
       active.sending = false
     }
@@ -1287,6 +1427,9 @@ export async function createBridge(ctx, cfg, options = {}) {
   async function handleEvent(event) {
     if (retired || controller.signal.aborted) return
     const data = event.data || {}
+    if (event.type !== 'session.text.delta') {
+      debug('event', 'received', `type=${event.type} session=${data.sessionID || ''}`)
+    }
     switch (event.type) {
       case 'permission.asked': return handlePermissionAsked(data)
       case 'permission.replied': return handlePermissionReplied(data)
@@ -1304,27 +1447,42 @@ export async function createBridge(ctx, cfg, options = {}) {
   }
 
   function startEvents() {
-    if (!ctx.event?.subscribe || typeof ctx.event.subscribe !== 'function') return
+    if (!ctx.event?.subscribe || typeof ctx.event.subscribe !== 'function') {
+      debug('events', 'unavailable', 'ctx.event.subscribe is not provided by this host')
+      return
+    }
     eventsTask = (async () => {
       let eventQueue = Promise.resolve()
+      debug('events', 'subscribe', `types=${BRIDGE_WATCH_EVENTS.join(',')}`)
       for await (const event of ctx.event.subscribe({ types: BRIDGE_WATCH_EVENTS, signal: controller.signal })) {
         const run = eventQueue
           .then(() => handleEvent(event))
-          .catch((error) => log(`Event ${event.type} failed: ${error.message}`))
+          .catch((error) => {
+            debug('events', 'handler-error', `type=${event.type} error=${error?.message || error}`)
+            log(`Event ${event.type} failed: ${error.message}`)
+          })
         eventQueue = run
         track(run)
       }
+      debug('events', 'stream-ended', 'subscription closed')
     })()
     track(eventsTask).catch((error) => {
-      if (!controller.signal.aborted) log(`Event subscription stopped: ${error.message}`)
+      if (!controller.signal.aborted) {
+        debug('events', 'subscription-error', error?.message || String(error))
+        log(`Event subscription stopped: ${error.message}`)
+      }
     })
   }
 
   async function learnPeer(from, autocrypt) {
-    if (!autocrypt) return { learned: false, establishedNow: false }
+    if (!autocrypt) {
+      debug('trust', 'learn-peer', `from=${from} result=no-autocrypt-header`)
+      return { learned: false, establishedNow: false }
+    }
     if (cfg.pinned.fingerprint) {
       const fingerprint = await keyFingerprint(autocrypt.keydata)
       if (fingerprint !== cfg.pinned.fingerprint) {
+        debug('trust', 'learn-peer-reject', `from=${from} fingerprint=${fingerprint} pinned=${cfg.pinned.fingerprint}`)
         log(`Ignoring Autocrypt key for ${from}: fingerprint ${fingerprint} does not match pinned fingerprint`)
         await setHandshake({ lastError: `Autocrypt fingerprint ${fingerprint} did not match the pinned fingerprint` })
         return { learned: false, establishedNow: false }
@@ -1340,7 +1498,10 @@ export async function createBridge(ctx, cfg, options = {}) {
         autocrypt: true,
       }
       await state.save()
+      debug('trust', 'learn-peer', `from=${from} learned=true preferEncrypt=${Boolean(autocrypt.preferEncrypt)}`)
       log(`Learned Autocrypt key for ${from} (${autocrypt.preferEncrypt ? 'mutual' : 'nopreference'})`)
+    } else {
+      debug('trust', 'learn-peer', `from=${from} learned=false key-unchanged`)
     }
     const establishedNow = !state.data.handshake.established
     if (establishedNow) {
@@ -1413,7 +1574,7 @@ export async function createBridge(ctx, cfg, options = {}) {
     }
   }
 
-  async function queueReply({ raw, to, messageId, sessionID, subject, encrypted, error }) {
+  async function queueReply({ raw, to, messageId, sessionID, subject, encrypted, error, allowSelf = false }) {
     const createdAt = Date.now()
     const entry = {
       id: randomUUID(),
@@ -1423,6 +1584,7 @@ export async function createBridge(ctx, cfg, options = {}) {
       sessionID: String(sessionID || ''),
       subject: String(subject || ''),
       encrypted: Boolean(encrypted),
+      allowSelf: Boolean(allowSelf && String(to || '').toLowerCase() === cfg.address),
       attempts: 0,
       nextAt: createdAt + OUTBOX_BASE_DELAY_MS,
       lastError: String(error?.message || error || 'SMTP error').slice(0, 500),
@@ -1431,6 +1593,7 @@ export async function createBridge(ctx, cfg, options = {}) {
     state.data.outbox.push(entry)
     pruneOutbox()
     await state.save()
+    debug('outbound', 'queued-retry', `to=${entry.to} messageId=${entry.messageId} error=${entry.lastError}`)
     log(`Queued reply to ${entry.to} for retry (${entry.lastError})`)
   }
 
@@ -1452,14 +1615,18 @@ export async function createBridge(ctx, cfg, options = {}) {
           && (cfg.pinned.requireEncrypted
             || Boolean(state.data.peers[entry.to]?.keydata)
             || (cfg.remote.mode === 'securejoin' && state.data.handshake.secureJoin?.verified))
-        if (entry.to !== cfg.pinned.contact || staleCleartext) {
+        const allowedRetry = entry.to === cfg.pinned.contact
+          || (entry.allowSelf && entry.to === cfg.address && debugEnabled)
+        if (!allowedRetry || staleCleartext) {
           state.data.outbox = state.data.outbox.filter((candidate) => candidate?.id !== entry.id)
+          debug('outbound', 'discard-stale', `to=${entry.to} messageId=${entry.messageId}`)
           log(`Discarded stale queued reply to ${entry.to}`)
           continue
         }
         try {
           await sender.send(Buffer.from(String(entry.raw || ''), 'base64'), String(entry.to || ''))
           state.data.outbox = state.data.outbox.filter((candidate) => candidate?.id !== entry.id)
+          debug('outbound', 'retry-sent', `to=${entry.to} messageId=${entry.messageId} attempts=${entry.attempts || 0}`)
           try {
             await rememberSent(entry.messageId, entry.to, entry.sessionID, entry.subject)
             if (entry.sessionID) await rememberThread(entry.messageId, entry.sessionID, entry.to)
@@ -1472,6 +1639,7 @@ export async function createBridge(ctx, cfg, options = {}) {
           entry.lastError = String(error?.message || error || 'SMTP error').slice(0, 500)
           const backoff = Math.min(OUTBOX_MAX_DELAY_MS, OUTBOX_BASE_DELAY_MS * 2 ** Math.min(entry.attempts - 1, 6))
           entry.nextAt = Date.now() + backoff
+          debug('outbound', 'retry-failed', `to=${entry.to} attempt=${entry.attempts} error=${entry.lastError}`)
           log(`Queued reply retry ${entry.attempts} to ${entry.to} failed: ${entry.lastError}`)
         }
       }
@@ -1494,16 +1662,32 @@ export async function createBridge(ctx, cfg, options = {}) {
     track(flushOutbox()).catch((error) => log(`Outbox flush failed: ${error.message}`))
   }
 
-  async function transmit({ to, text, attachments = [], inReplyTo, subject, headers = [], encrypt = true, sessionID = '' }) {
+  async function transmit({
+    to,
+    text,
+    attachments = [],
+    inReplyTo,
+    subject,
+    headers = [],
+    encrypt = true,
+    sessionID = '',
+    allowSelf = false,
+    peerKey = '',
+  }) {
     if (retired || controller.signal.aborted) throw new Error('Bridge is stopping')
     assertLeaseOwner()
     to = String(to || '').trim().toLowerCase()
-    if (!to || !allowed(to)) throw new Error('Refusing to send mail to a non-pinned recipient')
-    const protectedBody = await protect(buildInnerMime({ text, attachments }), to, encrypt)
+    const selfRecipient = Boolean(allowSelf && to === cfg.address)
+    if (!to || (!allowed(to) && !selfRecipient)) {
+      throw new Error('Refusing to send mail to a non-pinned recipient')
+    }
     const domain = cfg.address.split('@')[1] || 'localhost'
     const messageId = `${Date.now()}.${randomUUID()}@${domain}`
+    const date = new Date().toUTCString()
     const baseSubject = subject || (inReplyTo ? `Re: Message from ${cfg.displayName}` : `Message from ${cfg.displayName}`)
     const finalSubject = withSessionSubject(baseSubject, sessionID)
+    const subjectHeader = encodeHeader(safeHeaderValue(finalSubject, 1000))
+    const replyId = headerMessageId(inReplyTo)
     const receiptHeaders = cfg.remote?.readReceipts === false
       ? []
       : [
@@ -1511,12 +1695,40 @@ export async function createBridge(ctx, cfg, options = {}) {
         `Disposition-Notification-To: ${cfg.address}`,
         `Chat-Disposition-Notification-To: ${cfg.address}`,
       ]
+    // Delta Chat stores routing and receipt metadata in the protected inner
+    // headers of encrypted PGP/MIME mail. Keep outer headers too for ordinary
+    // mail clients that only inspect the envelope.
+    const innerHeaders = encrypt
+      ? [
+        `From: ${formatMailbox(cfg.displayName, cfg.address)}`,
+        `To: <${to}>`,
+        `Subject: ${subjectHeader}`,
+        `Date: ${date}`,
+        `Message-ID: ${headerMessageId(messageId)}`,
+        ...(replyId ? [`In-Reply-To: ${replyId}`, `References: ${replyId}`] : []),
+        'Chat-Version: 1.0',
+        ...receiptHeaders,
+        ...headers,
+      ]
+      : []
+    const protectedBody = await protect(
+      buildInnerMime({
+        text,
+        attachments,
+        headers: innerHeaders,
+        protectedHeaders: Boolean(encrypt),
+      }),
+      to,
+      encrypt,
+      peerKey,
+    )
     const raw = buildMail({
       cfg,
       to,
       subject: finalSubject,
       inReplyTo,
       messageId,
+      date,
       publicB64: identity.publicB64,
       contentType: protectedBody.contentType,
       body: protectedBody.body,
@@ -1528,6 +1740,13 @@ export async function createBridge(ctx, cfg, options = {}) {
     }
     const preview = responsePreview(
       String(text || '') || (attachments.length ? `[${attachments.length} attachment(s)]` : ''),
+    )
+    debug(
+      'outbound',
+      'transmit',
+      `to=${to}${sessionID ? ` session=${sessionID}` : ''} subject="${responsePreview(finalSubject, 120)}" `
+        + `encrypted=${encrypted} attachments=${attachments.length} chars=${String(text || '').length} `
+        + `bytes=${raw.length} preview="${preview}"`,
     )
     if (preview && state.data.meta.lastResponsePreview !== preview) {
       state.data.meta.lastResponsePreview = preview
@@ -1542,14 +1761,25 @@ export async function createBridge(ctx, cfg, options = {}) {
       await sender.send(raw, to)
     } catch (error) {
       queued = true
-      await queueReply({ raw, to, messageId, sessionID, subject: finalSubject, encrypted, error })
+      debug('outbound', 'send-error', `to=${to} messageId=${messageId} error=${error?.message || error}`)
+      await queueReply({
+        raw, to, messageId, sessionID, subject: finalSubject, encrypted, error,
+        allowSelf: selfRecipient,
+      })
     }
     if (!queued) {
       await rememberSent(messageId, to, sessionID, finalSubject)
       if (sessionID) await rememberThread(messageId, sessionID, to)
     }
+    debug(
+      'outbound',
+      queued ? 'queued' : 'sent',
+      `to=${to}${sessionID ? ` session=${sessionID}` : ''} messageId=${messageId} encrypted=${encrypted} `
+        + `subject="${responsePreview(finalSubject, 120)}" bytes=${raw.length}`,
+    )
     const delivery = queued ? 'Queued' : 'Sent'
     log(`${delivery} ${encrypted ? 'encrypted' : 'cleartext'} reply to ${to}${sessionID ? ` [session:${sessionID}]` : ''}`)
+    return { delivery, queued, messageId, encrypted, subject: finalSubject, bytes: raw.length, preview }
   }
 
   /** Send an RFC 8098 MDN that is also a Delta Chat-compatible receipt. */
@@ -1578,12 +1808,16 @@ export async function createBridge(ctx, cfg, options = {}) {
     })
     // RFC 8098: an MDN must not request another MDN and must use a null
     // envelope sender so no delivery status notification bounces back.
+    debug('receipt', 'send', `to=${to} originalMessageID=${id} bytes=${raw.length}`)
     await sender.send(raw, to, { envelopeFrom: '' })
+    debug('receipt', 'sent', `to=${to} originalMessageID=${id}`)
     log(`Sent read receipt to ${to} for ${id}`)
   }
 
   async function handleReadReceipt(from, receipt) {
     const action = String(receipt?.action || '').trim().toLowerCase()
+    const id = normalizeMessageId(receipt?.originalMessageID)
+    debug('receipt', 'received', `from=${from} action=${action || '(blank)'} originalMessageID=${id || '(none)'}`)
     // Only an unambiguous displayed notification confirms reading. Blank,
     // failed, denied, delayed, deleted and modifier-laden MDNs are delivery
     // information, not read receipts.
@@ -1591,12 +1825,12 @@ export async function createBridge(ctx, cfg, options = {}) {
       log(`Ignoring ${action} disposition notification from ${from}`)
       return
     }
-    const id = normalizeMessageId(receipt?.originalMessageID)
     if (!id) return
     const entry = state.data.sent[id]
     if (!entry || entry.to !== from || entry.receiptAt) return
     entry.receiptAt = Date.now()
     await state.save()
+    debug('receipt', 'confirmed', `from=${from} originalMessageID=${id}`)
     log(`Read receipt confirmed from ${from} for ${id}`)
   }
 
@@ -2313,10 +2547,12 @@ export async function createBridge(ctx, cfg, options = {}) {
       case 'watch': {
         if (!cfg.remote.watch) return 'Session watch is disabled in the GUI.'
         let target = sessionID
+        let targetLabel = ''
         if (command.argument) {
           const match = resolveSessionRef(catalog.sessions, command.argument, orderedSessions(catalog))
           if (!match) throw new Error(`Unknown session "${command.argument}"; use !sessions to list sessions`)
           target = match.id
+          if (match.alias) targetLabel = ` (#${match.alias})`
         }
         if (!target) return 'No session is bound. Use !watch <session> or !use <session> first.'
         state.data.watches[from] = {
@@ -2327,7 +2563,13 @@ export async function createBridge(ctx, cfg, options = {}) {
         }
         await state.save()
         await baselineWatch(target)
-        return `Watching session ${target}. You will get an encrypted mail when it finishes, fails or asks for a decision. Use !unwatch to stop.`
+        // The confirmation carries the watched session marker so replies in
+        // this thread continue in the watched session instead of whichever
+        // thread the !watch command was sent from.
+        return {
+          sessionID: target,
+          text: `Watching session ${target}${targetLabel}. You will get an encrypted mail when it finishes, fails or asks for a decision. Replies in this thread now go to that session; use !use <session> or !default to switch. Use !unwatch to stop.`,
+        }
       }
       case 'unwatch': {
         delete state.data.watches[from]
@@ -2364,6 +2606,7 @@ export async function createBridge(ctx, cfg, options = {}) {
       pruneRecords(state.data.quarantine)
       state.data.meta.lastInboundWarning = `Quarantined message ${id}: ${record.lastError}`
       await state.save()
+      debug('inbound', 'quarantined', `messageId=${id} attempts=${attempts} error=${record.lastError}`)
       log(`Quarantined inbound message ${id} after ${attempts} failures: ${record.lastError}`)
       onStatus(await getStatus())
       return 'skip'
@@ -2371,14 +2614,340 @@ export async function createBridge(ctx, cfg, options = {}) {
     state.data.retries[id] = record
     pruneRecords(state.data.retries)
     await state.save()
+    debug('inbound', 'retry', `messageId=${id} attempt=${attempts}/${INBOUND_MAX_ATTEMPTS} error=${record.lastError}`)
     log(`Inbound message ${id} will be retried (${attempts}/${INBOUND_MAX_ATTEMPTS}): ${record.lastError}`)
     return false
+  }
+
+  /**
+   * Local-only loopback self-test. A one-time random probe is mailed from and to
+   * the bridge's own account, signed+encrypted with the bridge key. Only that
+   * exact probe is accepted; ordinary mail from the bridge address still goes
+   * through the normal pinned-contact gate and is rejected.
+   */
+  async function runSelfTest(input = {}) {
+    assertLeaseOwner()
+    assertNotStopping()
+    if (!started) throw new Error('Start the Autocrypt bridge before running a self-test')
+    if (!debugEnabled) throw new Error('Enable Debug mode and Save & restart before running a self-test')
+    const mode = String(input.mode || 'echo').toLowerCase()
+    if (!['echo', 'session'].includes(mode)) throw new Error('Self-test mode must be echo or session')
+    const now = Date.now()
+    if (
+      activeSelfTest
+      && !['complete', 'failed'].includes(activeSelfTest.state)
+      && now - activeSelfTest.updatedAt < SELF_TEST_TTL_MS
+    ) {
+      throw new Error('A self-test is already in progress; wait for it to finish or try again later')
+    }
+    let targetSession = ''
+    if (mode === 'session') {
+      const catalog = await listSessions()
+      let requested = String(input.sessionID || '').trim()
+      if (!requested) requested = String(state.data.sessions[cfg.pinned.contact] || '')
+      if (!requested) throw new Error('No session is bound for the session self-test')
+      const match = catalog.sessions.find((entry) => entry.id === requested)
+        || resolveSessionRef(catalog.sessions, requested, orderedSessions(catalog))
+      if (!match) throw new Error(`Unknown self-test session "${requested}"`)
+      targetSession = match.id
+    }
+    const text = String(input.text || '').trim().slice(0, 2_000)
+      || (mode === 'echo'
+        ? 'Autocrypt bridge debug loopback ping.'
+        : 'Reply briefly to confirm the Autocrypt bridge debug self-test reached this session.')
+    const id = randomUUID()
+    const probe = {
+      id,
+      mode,
+      state: 'sending',
+      sessionID: targetSession,
+      startedAt: now,
+      updatedAt: now,
+      roundTripMs: 0,
+      outputs: 0,
+      lastError: '',
+      text,
+      inboundSeen: false,
+    }
+    activeSelfTest = probe
+    debug('selftest', 'start', `id=${id.slice(0, 8)} mode=${mode} session=${targetSession || '(none)'} text="${responsePreview(text, 120)}"`)
+    const domain = cfg.address.split('@')[1] || 'localhost'
+    const messageId = `${Date.now()}.${randomUUID()}@${domain}`
+    const subject = withSessionSubject(`Debug self-test (${mode}) ${id.slice(0, 8)}`, targetSession)
+    const date = new Date(now).toUTCString()
+    const subjectHeader = encodeHeader(safeHeaderValue(subject, 1000))
+    const inner = buildInnerMime({
+      text: `OpenCode Autocrypt Bridge debug self-test (${mode})\nProbe: ${id}\n\n${text}`,
+      headers: [
+        `From: ${formatMailbox(cfg.displayName, cfg.address)}`,
+        `To: <${cfg.address}>`,
+        `Subject: ${subjectHeader}`,
+        `Date: ${date}`,
+        `Message-ID: ${headerMessageId(messageId)}`,
+        'Chat-Version: 1.0',
+        `X-OpenCode-Debug-Probe: ${id}`,
+        `X-OpenCode-Debug-Mode: ${mode}`,
+      ],
+      protectedHeaders: true,
+    })
+    let raw
+    try {
+      const armored = await encryptMimeImpl(inner.entity, identity, [identity.publicB64])
+      const pgp = buildPgpMime(armored)
+      raw = buildMail({
+        cfg,
+        to: cfg.address,
+        subject,
+        messageId,
+        date,
+        publicB64: identity.publicB64,
+        contentType: pgp.contentType,
+        body: pgp.body,
+        headers: [
+          `X-OpenCode-Debug-Probe: ${id}`,
+          `X-OpenCode-Debug-Mode: ${mode}`,
+        ],
+      })
+    } catch (error) {
+      probe.state = 'failed'
+      probe.lastError = String(error?.message || error).slice(0, 500)
+      probe.updatedAt = Date.now()
+      debug('selftest', 'encrypt-failed', `id=${id.slice(0, 8)} ${probe.lastError}`)
+      throw new Error(`Self-test mail could not be encrypted: ${probe.lastError}`)
+    }
+    try {
+      await sender.send(raw, cfg.address)
+      probe.state = 'sent'
+      probe.updatedAt = Date.now()
+      debug('selftest', 'probe-sent', `id=${id.slice(0, 8)} mode=${mode} to=${cfg.address} messageId=${messageId} bytes=${raw.length}`)
+    } catch (error) {
+      probe.state = 'failed'
+      probe.lastError = String(error?.message || error).slice(0, 500)
+      probe.updatedAt = Date.now()
+      debug('selftest', 'send-failed', `id=${id.slice(0, 8)} ${probe.lastError}`)
+      throw new Error(`Self-test mail could not be sent: ${probe.lastError}`)
+    }
+    return { started: true, mode, probeID: id, sessionID: targetSession }
+  }
+
+  async function runEchoSelfTest(message) {
+    const probe = activeSelfTest
+    probe.state = 'echo-sending'
+    probe.updatedAt = Date.now()
+    const text = String(message.text || '').slice(0, 2_000)
+    const result = await transmit({
+      to: cfg.address,
+      subject: `Re: ${message.subject || 'debug self-test'}`,
+      inReplyTo: message.messageId,
+      headers: [`X-OpenCode-Debug-Echo: ${probe.id}`, 'X-OpenCode-Notice: debug-selftest'],
+      text: [
+        `Autocrypt bridge debug echo received ${text.length} characters.`,
+        '',
+        text,
+      ].join('\n'),
+      encrypt: true,
+      allowSelf: true,
+      peerKey: identity.publicB64,
+    })
+    probe.outputs = (probe.outputs || 0) + 1
+    probe.replyMessageId = result?.messageId || ''
+    probe.replyAt = Date.now()
+    probe.state = 'reply-sent'
+    probe.updatedAt = probe.replyAt
+    debug('selftest', 'echo-reply', `id=${probe.id.slice(0, 8)} messageId=${probe.replyMessageId} queued=${Boolean(result?.queued)}`)
+  }
+
+  async function runSessionSelfTest(message) {
+    const probe = activeSelfTest
+    const sessionID = probe.sessionID
+    if (!sessionID) throw new Error('No session for the session self-test')
+    probe.state = 'session-running'
+    probe.updatedAt = Date.now()
+    const text = probe.text || String(message.text || '')
+    const promptId = hashId(message.messageId)
+    await enqueue(sessionID, async () => {
+      const current = sessionStatus.get(sessionID)
+      const wasBusy = inFlight.has(sessionID) || current === 'busy' || current === 'retry'
+      inFlight.add(sessionID)
+      const finalSubject = withSessionSubject(`Re: Message from ${cfg.displayName}`, sessionID)
+      const active = {
+        from: cfg.address,
+        sessionID,
+        inReplyTo: message.messageId,
+        subject: finalSubject,
+        userMessageID: promptId,
+        sendProgress: cfg.remote.progress !== false,
+        startedAt: Date.now(),
+        lastSentAt: Date.now(),
+        text: '',
+        sentLength: 0,
+        allowSelf: true,
+        peerKey: identity.publicB64,
+        debugSelfTest: probe.id,
+      }
+      progress.set(sessionID, active)
+      try {
+        debug('selftest', 'session-prompt', `id=${probe.id.slice(0, 8)} session=${sessionID} chars=${text.length} preview="${responsePreview(text, 120)}" busy=${wasBusy}`)
+        assertNotStopping()
+        const promptResult = await ctx.session.prompt({
+          sessionID,
+          id: promptId,
+          text,
+          delivery: wasBusy ? 'queue' : 'steer',
+          metadata: {
+            source: 'autocrypt-debug-selftest',
+            from: cfg.address,
+            messageId: message.messageId,
+            sessionID,
+          },
+        })
+        active.userMessageID = promptResult?.id || promptId
+        debug('selftest', 'session-accepted', `id=${probe.id.slice(0, 8)} userMessageID=${active.userMessageID} delivery=${promptResult?.delivery || ''} queued=${wasBusy || promptResult?.delivery === 'queue'}`)
+        await ctx.session.wait({ sessionID })
+        debug('selftest', 'session-wait-done', `id=${probe.id.slice(0, 8)} session=${sessionID}`)
+        const messages = await ctx.session.context({ sessionID })
+        const index = messages.findIndex((entry) => entry.id === active.userMessageID)
+        const assistantMessages = (index < 0 ? [] : messages.slice(index + 1))
+          .filter((entry) => entry.type === 'assistant' && !entry.error)
+        const replies = assistantMessages
+          .flatMap((entry) => entry.content.filter((part) => part.type === 'text').map((part) => part.text))
+          .join('\n\n')
+          .trim()
+        const sentProgress = Boolean(active.sentLength)
+        const mailedText = active.text.slice(0, active.sentLength)
+        const finalSource = replies || active.text
+        const remaining = unreportedRemainder(finalSource, mailedText)
+        const terminalText = remaining || (sentProgress ? `Completed in session ${sessionID}.` : '')
+        debug('selftest', 'session-output', `id=${probe.id.slice(0, 8)} messages=${messages.length} assistant=${assistantMessages.length} replyChars=${replies.length} deltaChars=${active.text.length} mailedChars=${active.sentLength}`)
+        if (!terminalText) throw new Error('Session produced no assistant text for the self-test')
+        const result = await transmit({
+          to: cfg.address,
+          text: `[Debug self-test session ${sessionID}]\n\n${terminalText}`,
+          inReplyTo: message.messageId,
+          subject: active.subject,
+          sessionID,
+          headers: [`X-OpenCode-Debug-Result: ${probe.id}`, 'X-OpenCode-Notice: debug-selftest'],
+          encrypt: true,
+          allowSelf: true,
+          peerKey: identity.publicB64,
+        })
+        probe.outputs = (probe.outputs || 0) + 1
+        probe.replyMessageId = result?.messageId || ''
+        probe.replyAt = Date.now()
+        probe.state = 'reply-sent'
+        probe.updatedAt = probe.replyAt
+        debug('selftest', 'session-reply', `id=${probe.id.slice(0, 8)} messageId=${probe.replyMessageId} queued=${Boolean(result?.queued)} chars=${terminalText.length}`)
+      } catch (error) {
+        probe.state = 'failed'
+        probe.lastError = String(error?.message || error).slice(0, 500)
+        probe.updatedAt = Date.now()
+        debug('selftest', 'session-failed', `id=${probe.id.slice(0, 8)} ${probe.lastError}`)
+      } finally {
+        progress.delete(sessionID)
+        inFlight.delete(sessionID)
+        pruneMap(sessionStatus)
+        sessionStatus.set(sessionID, 'idle')
+        await flushPendingWatch(sessionID, [])
+      }
+    })
+  }
+
+  async function handleSelfTestMail(raw) {
+    if (!debugEnabled || !activeSelfTest) return false
+    let headers
+    try {
+      headers = parseRawHeaders(raw)
+    } catch {
+      return false
+    }
+    const probeHeader = String(headers.get(DEBUG_PROBE_HEADER) || '').trim()
+    const echoHeader = String(headers.get(DEBUG_ECHO_HEADER) || '').trim()
+    const resultHeader = String(headers.get(DEBUG_RESULT_HEADER) || '').trim()
+    const progressHeader = String(headers.get(DEBUG_PROGRESS_HEADER) || '').trim()
+    const probeId = probeHeader || echoHeader || resultHeader || progressHeader
+    if (!probeId || probeId !== activeSelfTest.id) return false
+    const outerFrom = emailFromHeader(headers.get('from'))
+    if (outerFrom !== cfg.address) {
+      debug('selftest', 'reject-sender', `probe=${probeId.slice(0, 8)} from=${outerFrom || 'unknown'}`)
+      return false
+    }
+    const kind = probeHeader ? 'probe' : (echoHeader ? 'echo' : (resultHeader ? 'result' : 'progress'))
+    if ((kind === 'echo' || kind === 'result') && activeSelfTest.state !== 'reply-sent') {
+      debug('selftest', 'ignore-reply', `probe=${probeId.slice(0, 8)} kind=${kind} state=${activeSelfTest.state}`)
+      return true
+    }
+    if (kind === 'progress' && (
+      activeSelfTest.mode !== 'session'
+      || !['session-running', 'reply-sent'].includes(activeSelfTest.state)
+    )) {
+      return true
+    }
+    let message
+    try {
+      message = await parseIncoming(
+        raw,
+        cfg,
+        identity,
+        log,
+        { fingerprint: selfFingerprint, keyB64: identity.publicB64 },
+        identity.publicB64,
+        { persistAttachments: false },
+      )
+    } catch (error) {
+      debug('selftest', 'parse-failed', `probe=${probeId.slice(0, 8)} kind=${kind} ${error.message}`)
+      if (kind === 'probe') {
+        activeSelfTest.state = 'failed'
+        activeSelfTest.lastError = String(error?.message || error).slice(0, 500)
+        activeSelfTest.updatedAt = Date.now()
+      }
+      return true
+    }
+    if (!message.encrypted || !message.signatureVerified || message.from !== cfg.address) {
+      debug('selftest', 'reject-message', `probe=${probeId.slice(0, 8)} kind=${kind} encrypted=${message.encrypted} signed=${message.signatureVerified} from=${message.from}`)
+      return true
+    }
+    if (kind === 'progress') {
+      debug('selftest', 'progress-received', `id=${probeId.slice(0, 8)} session=${activeSelfTest.sessionID} chars=${String(message.text || '').length} preview="${responsePreview(message.text, 120)}"`)
+      return true
+    }
+    if (kind === 'probe') {
+      if (activeSelfTest.state !== 'sent') {
+        debug('selftest', 'ignore-probe', `probe=${probeId.slice(0, 8)} state=${activeSelfTest.state}`)
+        return true
+      }
+      activeSelfTest.inboundSeen = true
+      activeSelfTest.inboundAt = Date.now()
+      activeSelfTest.inboundMessageId = message.messageId
+      activeSelfTest.updatedAt = activeSelfTest.inboundAt
+      debug('selftest', 'probe-received', `id=${probeId.slice(0, 8)} mode=${activeSelfTest.mode} encrypted=${message.encrypted} signed=${message.signatureVerified} subject="${responsePreview(message.subject, 120)}" text="${responsePreview(message.text, 120)}"`)
+      try {
+        if (activeSelfTest.mode === 'echo') await runEchoSelfTest(message)
+        else await runSessionSelfTest(message)
+      } catch (error) {
+        activeSelfTest.state = 'failed'
+        activeSelfTest.lastError = String(error?.message || error).slice(0, 500)
+        activeSelfTest.updatedAt = Date.now()
+        debug('selftest', 'failed', `id=${probeId.slice(0, 8)} ${activeSelfTest.lastError}`)
+      }
+      return true
+    }
+    if (kind === 'echo' && activeSelfTest.mode !== 'echo') return true
+    if (kind === 'result' && activeSelfTest.mode !== 'session') return true
+    activeSelfTest.state = 'complete'
+    activeSelfTest.completedAt = Date.now()
+    activeSelfTest.updatedAt = activeSelfTest.completedAt
+    activeSelfTest.roundTripMs = activeSelfTest.completedAt - activeSelfTest.startedAt
+    activeSelfTest.outputs = Math.max(1, Number(activeSelfTest.outputs) || 0)
+    activeSelfTest.lastError = ''
+    debug('selftest', 'complete', `id=${probeId.slice(0, 8)} mode=${activeSelfTest.mode} kind=${kind} roundTripMs=${activeSelfTest.roundTripMs} outputs=${activeSelfTest.outputs} replyChars=${String(message.text || '').length} preview="${responsePreview(message.text, 120)}"`)
+    return true
   }
 
   async function processIncoming(raw) {
     if (leaseAttempted && !leaseHeld) return false
     if (retired || controller.signal.aborted) return true
     lastInboundSummary = rawInboundSummary(raw)
+    debug('inbound', 'received', `bytes=${raw?.length || 0} summary="${responsePreview(lastInboundSummary, 160)}"`)
     let message
     let promptAccepted = false
     // A completed message clears its retry/quarantine record. Failures keep it
@@ -2392,6 +2961,12 @@ export async function createBridge(ctx, cfg, options = {}) {
       return value
     }
     try {
+      try {
+        if (await handleSelfTestMail(raw)) return done()
+      } catch (error) {
+        log(`Debug self-test mail failed: ${error.message}`)
+        return done()
+      }
       try {
         if (await handleSecureJoinPubkey(raw)) return done()
       } catch (error) {
@@ -2410,16 +2985,27 @@ export async function createBridge(ctx, cfg, options = {}) {
       } catch (error) {
         // Permanent rejections cannot be fixed by retrying; consuming them
         // keeps one malformed message from blocking the whole mailbox.
+        debug('inbound', 'parse-rejected', error.message)
         log(`Rejected message: ${error.message}`)
         return done()
       }
       const from = String(message.from || '').toLowerCase()
       lastInboundSummary = formatInboundSummary(from, message.subject)
+      debug(
+        'inbound',
+        'parsed',
+        `from=${from} messageId=${message.messageId} subject="${responsePreview(message.subject, 160)}" `
+          + `encrypted=${Boolean(message.encrypted)} signed=${Boolean(message.signatureVerified)} `
+          + `receipt=${Boolean(message.wantsReceipt)} attachments=${message.attachments?.length || 0} `
+          + `chars=${String(message.text || '').length} preview="${responsePreview(message.text, 120)}"`,
+      )
       if (!from || !allowed(from)) {
+        debug('inbound', 'rejected', `from=${from || 'unknown'} reason=not-pinned`)
         log(`Ignoring message from ${from || 'unknown'}`)
         return done()
       }
       if (cfg.remote.mode === 'securejoin' && state.data.handshake.secureJoin?.verified && !message.encrypted) {
+        debug('inbound', 'rejected', `from=${from} reason=plaintext-after-securejoin`)
         log(`Ignoring plaintext from ${from}: encrypted-only mode is active after SecureJoin`)
         return done()
       }
@@ -2429,10 +3015,12 @@ export async function createBridge(ctx, cfg, options = {}) {
         log(`SecureJoin confirmation failed: ${error.message}`)
       }
       if (message.secureJoin?.step) {
+        debug('inbound', 'ignored', `from=${from} reason=unaccepted-securejoin-step step=${message.secureJoin.step}`)
         log(`Ignoring unaccepted SecureJoin step ${message.secureJoin.step}`)
         return done()
       }
       if (cfg.remote.mode === 'securejoin' && !state.data.handshake.verified) {
+        debug('inbound', 'ignored', `from=${from} reason=awaiting-securejoin-verification`)
         log(`Ignoring ${from}: waiting for SecureJoin verification`)
         return done()
       }
@@ -2443,6 +3031,7 @@ export async function createBridge(ctx, cfg, options = {}) {
         return done()
       }
       if (seenBefore(message.messageId)) {
+        debug('inbound', 'duplicate', `messageId=${message.messageId}`)
         delete state.data.retries[message.messageId]
         delete state.data.quarantine[message.messageId]
         await state.save()
@@ -2450,12 +3039,20 @@ export async function createBridge(ctx, cfg, options = {}) {
       }
       const retry = state.data.retries[message.messageId]
       if (retry && Number(retry.nextAt || 0) > Date.now()) {
+        debug('inbound', 'retry-wait', `messageId=${message.messageId} nextAt=${new Date(Number(retry.nextAt)).toISOString()}`)
         log(`Waiting to retry inbound message ${message.messageId}`)
         return done(false)
       }
       await markSeen(message.messageId)
 
       const command = parseSessionCommand(message.text)
+      debug(
+        'inbound',
+        command ? 'command' : 'prompt',
+        command
+          ? `command=${command.command} argument="${responsePreview(command.argument, 80)}" restChars=${String(command.rest || '').length}`
+          : `chars=${String(message.text || '').length} preview="${responsePreview(message.text, 120)}"`,
+      )
       const { establishedNow } = await learnPeer(from, message.autocrypt)
       if (message.wantsReceipt) {
         try {
@@ -2483,6 +3080,12 @@ export async function createBridge(ctx, cfg, options = {}) {
         return done()
       }
       const sessionID = resolution.sessionID
+      debug(
+        'routing',
+        'resolved',
+        `messageId=${message.messageId} session=${sessionID || '(none)'} reason=${resolution.reason || ''} `
+          + `subjectMarker="${sessionFromSubject(message.subject)}" inReplyTo="${message.inReplyTo || ''}"`,
+      )
       await rememberThread(message.messageId, sessionID, from)
 
       if (establishedNow && sessionID) {
@@ -2499,8 +3102,12 @@ export async function createBridge(ctx, cfg, options = {}) {
           return done()
         }
         const catalog = await listSessions()
-        const text = await localCommandReply(from, message, command, catalog, sessionID, resolution)
-        await sendCommandReply(from, message, sessionID, text)
+        const local = await localCommandReply(from, message, command, catalog, sessionID, resolution)
+        const reply = local && typeof local === 'object' ? local : { text: String(local ?? '') }
+        const replySessionID = reply.sessionID === undefined ? sessionID : String(reply.sessionID || '')
+        if (replySessionID !== sessionID) await rememberThread(message.messageId, replySessionID, from)
+        debug('command', command.command, `session=${replySessionID || '(none)'} chars=${reply.text.length} preview="${responsePreview(reply.text, 120)}"`)
+        await sendCommandReply(from, message, replySessionID, reply.text)
         return done()
       }
       if (command?.command === 'use' && !command.rest) {
@@ -2554,6 +3161,12 @@ export async function createBridge(ctx, cfg, options = {}) {
           // the structured `metadata` field so it can never be echoed back into
           // the conversation and mistaken for something the contact wrote.
           const text = command?.rest || message.text || '(message contained no plain text)'
+          debug(
+            'session',
+            'prompt',
+            `session=${sessionID} promptId=${promptId} chars=${String(text || '').length} attachments=${files.length} `
+              + `busy=${wasBusy} delivery=${wasBusy ? 'queue' : 'steer'} preview="${responsePreview(text, 120)}"`,
+          )
           assertNotStopping()
           const promptResult = await ctx.session.prompt({
             sessionID,
@@ -2575,11 +3188,17 @@ export async function createBridge(ctx, cfg, options = {}) {
           promptAccepted = true
           active.userMessageID = promptResult?.id || promptId
           const queued = wasBusy || promptResult?.delivery === 'queue'
+          debug(
+            'session',
+            'prompt-accepted',
+            `session=${sessionID} userMessageID=${active.userMessageID} delivery=${promptResult?.delivery || ''} queued=${queued}`,
+          )
           if (queued) {
             await sendCommandReply(from, message, sessionID, `Session ${sessionID} is busy; your prompt was queued. You will receive one answer when it completes.`)
           }
           try {
             await ctx.session.wait({ sessionID })
+            debug('session', 'wait-done', `session=${sessionID} userMessageID=${active.userMessageID}`)
             const messages = await ctx.session.context({ sessionID })
             const index = messages.findIndex((entry) => entry.id === active.userMessageID)
             const assistantMessages = (index < 0 ? [] : messages.slice(index + 1))
@@ -2603,6 +3222,13 @@ export async function createBridge(ctx, cfg, options = {}) {
             const remaining = unreportedRemainder(finalSource, mailedText)
             const attachments = await attachmentsFromSession(assistantMessages, sessionID)
             const terminalText = remaining || (sentProgress ? `Completed in session ${sessionID}.` : '')
+            debug(
+              'session',
+              'output',
+              `session=${sessionID} messages=${messages.length} assistant=${assistantMessages.length} `
+                + `replyChars=${replies.length} deltaChars=${active.text.length} mailedChars=${active.sentLength} `
+                + `remaining=${remaining.length} attachments=${attachments.length} preview="${responsePreview(terminalText, 120)}"`,
+            )
             if (terminalText || attachments.length) {
               await transmit({
                 to: from,
@@ -2627,6 +3253,7 @@ export async function createBridge(ctx, cfg, options = {}) {
       })
       return done()
     } catch (error) {
+      debug('inbound', 'failed', `messageId=${message?.messageId || ''} promptAccepted=${promptAccepted} error=${error?.message || error}`)
       if (message?.messageId && !promptAccepted) await unmarkSeen(message.messageId)
       log(`Inbound mail failed: ${error.message}`)
       // Malformed mail can never succeed on retry and would block the mailbox.
@@ -2638,7 +3265,15 @@ export async function createBridge(ctx, cfg, options = {}) {
   async function rescanInbox() {
     assertLeaseOwner()
     const rescan = options.rescanMailbox || rescanMailbox
-    const result = await rescan(cfg, store, handle, log, controller.signal)
+    const result = await rescan(
+      cfg,
+      store,
+      handle,
+      log,
+      controller.signal,
+      undefined,
+      (event, detail) => debug('imap-rescan', event, detail),
+    )
     log(`Rescanned ${result.total} mailbox message(s); handled ${result.processed}`)
     onStatus(await getStatus())
     return getStatus()
@@ -2820,6 +3455,7 @@ export async function createBridge(ctx, cfg, options = {}) {
       log,
       undefined,
       recordMailDiagnostic,
+      (event, detail) => debug('imap', event, detail),
     ))
     Promise.resolve(imapTask).catch((error) => {
       if (!controller.signal.aborted) log(`Mail loop stopped: ${error.message}`)
@@ -2875,6 +3511,9 @@ export async function createBridge(ctx, cfg, options = {}) {
     bindSession,
     createAndBindSession,
     sendFile,
+    getDebugLog,
+    clearDebugLog,
+    runSelfTest,
     getIdentity: () => identity,
   }
 }

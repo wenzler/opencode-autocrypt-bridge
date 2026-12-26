@@ -6,7 +6,7 @@ import { BridgeRpc } from './rpc.js'
 import { formatSessionDirectory } from './session.js'
 import { applySettingValues, settingsView, storedSettings } from './settings.js'
 
-const PLUGIN_VERSION = '0.5.41'
+const PLUGIN_VERSION = '0.5.42'
 const STORAGE_KEY = 'autocrypt.settings'
 const RUNTIME_KEY = Symbol.for('opencode-autocrypt-bridge.runtime')
 
@@ -109,6 +109,7 @@ async function setupInstance(ctx, slot) {
     lastPushMessage: '',
     lastManualFetchMessage: '',
     lastResponsePreview: '',
+    debugMode: false,
     ...status,
     configured: Boolean(current?.cfg),
   })
@@ -342,6 +343,20 @@ async function setupInstance(ctx, slot) {
         error: String(input.error || ''),
       })
       return { accepted: true }
+    },
+    getDebugLog: async (input = {}) => {
+      if (!slot.runtime?.bridge) {
+        return { enabled: false, entries: [], next: 0, selfTest: null }
+      }
+      return slot.runtime.bridge.getDebugLog(input)
+    },
+    clearDebugLog: async () => {
+      if (slot.runtime?.bridge) slot.runtime.bridge.clearDebugLog()
+      return { accepted: true }
+    },
+    runSelfTest: async (input = {}) => {
+      if (!slot.runtime?.bridge) throw new Error('Autocrypt Bridge is not configured')
+      return slot.runtime.bridge.runSelfTest(input)
     },
   })
   if (slot.token !== token) {
