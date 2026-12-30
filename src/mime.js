@@ -1,7 +1,95 @@
-import { randomUUID } from 'node:crypto'
+import { randomInt, randomUUID } from 'node:crypto'
 import { autocryptHeader } from './headers.js'
 
 const CRLF = '\r\n'
+export const HIDDEN_RECIPIENTS = '"hidden-recipients": ;'
+export const OUTER_SUBJECT_PLACEHOLDER = '[...]'
+export const OUTER_DATE_MAX_PAST_SECONDS = 6 * 24 * 60 * 60
+
+/** Header Protection protected/hidden sets from Delta Chat §5.1. */
+export const PROTECTED_HEADER_NAMES = new Set([
+  'return-path', 'auto-submitted', 'autocrypt-setup-message', 'date', 'from',
+  'sender', 'reply-to', 'to', 'cc', 'bcc', 'message-id', 'in-reply-to',
+  'references', 'secure-join',
+])
+export const HIDDEN_HEADER_NAMES = new Set([
+  'chat-user-avatar', 'chat-group-avatar', 'chat-delete', 'chat-edit',
+])
+const REPLACED_PROTECTED_IDENTITIES = new Set([
+  'from', 'sender', 'reply-to', 'to', 'cc', 'bcc', 'chat-group-past-members', 'list-post',
+])
+
+export function isProtectedHeader(name) {
+  const key = String(name || '').trim().toLowerCase()
+  return key.startsWith('chat-') || PROTECTED_HEADER_NAMES.has(key)
+}
+
+export function isHiddenHeader(name) {
+  return HIDDEN_HEADER_NAMES.has(String(name || '').trim().toLowerCase())
+}
+
+/** True when a MIME header map carries the Delta Chat `hp` parameter. */
+export function hasHeaderProtection(headers) {
+  const value = headers instanceof Map ? headers.get('content-type') : headers?.['content-type']
+  return /(?:^|;)\s*hp\s*=/i.test(String(value || ''))
+}
+
+/**
+ * Merge nested inner headers into outer headers per Delta Chat §5.2.
+ *
+ * Hidden outer headers are never trusted. With `hp`, supplied inner headers
+ * replace outer values and protected identities are cleared wholesale; without
+ * `hp`, non-empty values override and protected headers still win over outer
+ * values. Encrypted signed messages discard the outer Subject/List-ID first.
+ */
+export function mergeProtectedHeaders(outerHeaders, innerHeaders, { encrypted = false } = {}) {
+  const toMap = (source) => {
+    const map = new Map()
+    if (source instanceof Map) {
+      for (const [key, value] of source) map.set(String(key).toLowerCase(), value)
+    } else {
+      for (const [key, value] of Object.entries(source || {})) map.set(String(key).toLowerCase(), value)
+    }
+    return map
+  }
+  const outer = toMap(outerHeaders)
+  const inner = toMap(innerHeaders)
+  const hp = hasHeaderProtection(inner)
+  const merged = new Map(outer)
+  if (encrypted) {
+    merged.delete('subject')
+    merged.delete('list-id')
+  }
+  for (const key of [...merged.keys()]) {
+    if (isHiddenHeader(key)) merged.delete(key)
+  }
+  if (hp) {
+    for (const key of REPLACED_PROTECTED_IDENTITIES) merged.delete(key)
+  }
+  for (const [key, rawValue] of inner) {
+    const value = String(rawValue ?? '')
+    const nonEmpty = Boolean(value.trim())
+    if (hp) {
+      // With hp every supplied inner header replaces the outer value; an
+      // empty supplied header clears it.
+      merged.delete(key)
+      if (nonEmpty) merged.set(key, value)
+    } else if (isProtectedHeader(key)) {
+      // Without hp protected headers still replace previously stored outer
+      // values, including clearing them when the protected value is empty.
+      merged.delete(key)
+      if (nonEmpty) merged.set(key, value)
+    } else if (nonEmpty) {
+      merged.set(key, value)
+    }
+  }
+  return merged
+}
+
+/** RFC 2822 timestamp randomized up to six days in the past (Delta Chat §5.3). */
+export function randomizedOuterDate(now = Date.now()) {
+  return new Date(now - randomInt(0, OUTER_DATE_MAX_PAST_SECONDS + 1) * 1000).toUTCString()
+}
 
 export function encodeHeader(value) {
   const text = String(value || '')
@@ -98,6 +186,18 @@ function attachmentPart(attachment) {
   ].join('')
 }
 
+
+/** Build HP-Outer copies for the minimal outer headers we emit on encrypted mail. */
+export function outerHeaderProtection({ from, to, subjectHeader, date, messageIdHeader }) {
+  return [
+    ...(from ? [`HP-Outer: From: ${safeHeaderValue(from, 320)}`] : []),
+    ...(date ? [`HP-Outer: Date: ${safeHeaderValue(date, 128)}`] : []),
+    ...(messageIdHeader ? [`HP-Outer: Message-ID: ${safeHeaderValue(messageIdHeader, 512)}`] : []),
+    ...(subjectHeader ? [`HP-Outer: Subject: ${safeHeaderValue(subjectHeader, 1000)}`] : []),
+    ...(to ? [`HP-Outer: To: ${safeHeaderValue(to, 320)}`] : []),
+  ]
+}
+
 /** Build the inner MIME entity that is sent in the clear or encrypted as PGP/MIME. */
 export function buildInnerMime({
   text,
@@ -105,12 +205,30 @@ export function buildInnerMime({
   headers: extraHeaders = [],
   protectedHeaders = false,
 }) {
-  const boundary = `opencode-${randomUUID()}`
-  const parts = [textPart(text), ...attachments.map(attachmentPart)]
-  const body = parts.map((part) => `--${boundary}${CRLF}${part}${CRLF}`).join('') + `--${boundary}--${CRLF}`
   // Delta Chat reads routing/chat metadata only from protected inner headers on
   // encrypted mail; the standard parameter also marks them for other clients.
   const protection = protectedHeaders ? '; protected-headers="v1"; hp="cipher"' : ''
+  if (!attachments.length) {
+    // §6.1: a message without attachments remains a single text/plain part.
+    const contentType = `text/plain; charset=utf-8${protection}`
+    const body = Buffer.from(base64Lines(Buffer.from(text || '', 'utf8')), 'ascii')
+    const headers = [
+      ...extraHeaders.map(safeHeaderLine).filter(Boolean),
+      `MIME-Version: 1.0`,
+      `Content-Type: ${contentType}`,
+      `Content-Transfer-Encoding: base64`,
+      '',
+      '',
+    ].join(CRLF)
+    return {
+      contentType,
+      body,
+      entity: Buffer.concat([Buffer.from(headers, 'utf8'), body]),
+    }
+  }
+  const boundary = `opencode-${randomUUID()}`
+  const parts = [textPart(text), ...attachments.map(attachmentPart)]
+  const body = parts.map((part) => `--${boundary}${CRLF}${part}${CRLF}`).join('') + `--${boundary}--${CRLF}`
   const contentType = `multipart/mixed; boundary="${boundary}"${protection}`
   const headers = [
     ...extraHeaders.map(safeHeaderLine).filter(Boolean),
@@ -127,42 +245,42 @@ export function buildInnerMime({
 }
 
 /**
- * Build an RFC 8098 MDN that also satisfies Delta Chat's read-receipt format.
- * RFC 8098 requires Final-Recipient and recommends Reporting-UA; Delta Chat
- * requires the displayed disposition and the exact Original-Message-ID.
+ * Build the Delta Chat §16.2 MDN shape. The report has the exact human-readable
+ * body, Original-Message-ID and displayed disposition, with no Final-Recipient.
  */
-export function buildReadReceiptMime({ originalMessageID, recipient = '' }) {
+export function buildReadReceiptMime({ originalMessageID, headers = [], protectedHeaders = false }) {
   const boundary = `opencode-mdn-${randomUUID()}`
   const original = String(originalMessageID || '').trim().replace(/^<|>$/g, '').replace(/[\r\n]/g, '')
-  // RFC 8098 Final-Recipient is the original recipient, not the MDN destination.
-  const finalRecipient = String(recipient || '').trim().replace(/[\r\n]/g, '')
   const fields = [
-    'Reporting-UA: opencode-autocrypt-bridge',
-    ...(finalRecipient ? [`Final-Recipient: rfc822; ${finalRecipient}`] : []),
     `Original-Message-ID: <${original}>`,
     'Disposition: manual-action/MDN-sent-automatically; displayed',
   ].join(CRLF)
   const body = [
     `--${boundary}`,
-    'Content-Type: text/plain; charset=utf-8',
-    'Content-Transfer-Encoding: 7bit',
+    'Content-Type: text/plain',
     '',
     'This is a receipt notification.',
     `--${boundary}`,
     'Content-Type: message/disposition-notification',
-    'Content-Transfer-Encoding: 7bit',
     '',
     fields,
     '',
     `--${boundary}--`,
     '',
   ].join(CRLF)
-  const contentType = `multipart/report; report-type=disposition-notification; boundary="${boundary}"`
-  const headers = `MIME-Version: 1.0${CRLF}Content-Type: ${contentType}${CRLF}${CRLF}`
+  const protection = protectedHeaders ? '; protected-headers="v1"; hp="cipher"' : ''
+  const contentType = `multipart/report; report-type=disposition-notification; boundary="${boundary}"${protection}`
+  const headerLines = [
+    ...headers.map(safeHeaderLine).filter(Boolean),
+    'MIME-Version: 1.0',
+    `Content-Type: ${contentType}`,
+    '',
+    '',
+  ].join(CRLF)
   return {
     contentType,
     body: Buffer.from(body, 'utf8'),
-    entity: Buffer.concat([Buffer.from(headers, 'utf8'), Buffer.from(body, 'utf8')]),
+    entity: Buffer.concat([Buffer.from(headerLines, 'utf8'), Buffer.from(body, 'utf8')]),
   }
 }
 
@@ -201,24 +319,28 @@ export function buildMail({
   from,
   autocryptAddress,
   date,
+  toHeader,
+  chatVersion = true,
+  bridgeMarker = true,
+  includeThread = true,
 }) {
   const fromAddress = safeHeaderValue(from || formatMailbox(cfg.displayName, cfg.address), 320)
   const toAddress = safeHeaderValue(to, 320)
   const replyId = headerMessageId(inReplyTo)
   const headerLines = [
     `From: ${fromAddress}`,
-    `To: <${toAddress}>`,
+    `To: ${toHeader ? safeHeaderValue(toHeader, 320) : `<${toAddress}>`}`,
     `Subject: ${encodeHeader(safeHeaderValue(subject, 1000))}`,
     `Date: ${date || new Date().toUTCString()}`,
     `Message-ID: ${headerMessageId(messageId)}`,
-    ...(replyId ? [`In-Reply-To: ${replyId}`, `References: ${replyId}`] : []),
+    ...(includeThread && replyId ? [`In-Reply-To: ${replyId}`, `References: ${replyId}`] : []),
     ...(publicB64
       ? [`Autocrypt: ${autocryptHeader(autocryptAddress || cfg.address, publicB64, cfg.key.preferEncryptMutual)}`]
       : []),
     // Display-compatibility marker only. It is not a handshake signal and
     // never enables invite-protocol behavior.
-    'Chat-Version: 1.0',
-    'X-OpenCode-Autocrypt-Bridge: 1',
+    ...(chatVersion ? ['Chat-Version: 1.0'] : []),
+    ...(bridgeMarker ? ['X-OpenCode-Autocrypt-Bridge: 1'] : []),
     ...headers.map(safeHeaderLine).filter(Boolean),
     'MIME-Version: 1.0',
     `Content-Type: ${safeHeaderValue(contentType)}`,
@@ -297,7 +419,7 @@ function decodeTransferEncoding(value, encoding) {
 }
 
 /** Read the machine-readable part of an MDN, including Delta Chat's variant. */
-export function parseDispositionNotification(raw) {
+export function parseDispositionReport(raw) {
   const text = (Buffer.isBuffer(raw) ? raw.toString('latin1') : String(raw || '')).replace(/\r\n/g, '\n')
   const separator = text.indexOf('\n\n')
   if (separator < 0) return undefined
@@ -336,9 +458,20 @@ export function parseDispositionNotification(raw) {
       disposition,
       action,
       originalMessageID: String(fields.get('original-message-id') || headers.get('in-reply-to') || ''),
+      additionalMessageIDs: String(fields.get('additional-message-ids') || ''),
     }
   }
   return result
+}
+
+export function parseDispositionNotification(raw) {
+  const report = parseDispositionReport(raw)
+  if (!report) return undefined
+  return {
+    disposition: report.disposition,
+    action: report.action,
+    originalMessageID: report.originalMessageID,
+  }
 }
 
 export function extractArmored(raw) {

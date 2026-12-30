@@ -84265,6 +84265,18 @@ var COMMAND_SPECS = [
     gate: "always"
   },
   {
+    names: ["queue"],
+    usage: "!queue <instruction>",
+    description: "queue an instruction behind the current run",
+    gate: "always"
+  },
+  {
+    names: ["steer"],
+    usage: "!steer <instruction>",
+    description: "steer an instruction into the active run before its next model call",
+    gate: "always"
+  },
+  {
     names: ["status"],
     usage: "!status",
     description: "show binding, encryption and remote-control state",
@@ -84575,22 +84587,30 @@ function parseQuestionAnswers(fields = [], text = "") {
 }
 function formatPeek(messages = [], limit = 5) {
   const count = Math.max(1, Math.min(Number(limit) || 5, 20));
-  const selected = (Array.isArray(messages) ? messages : []).slice(-count);
-  if (!selected.length) return "No session messages are available yet.";
-  const lines = [`Last ${selected.length} message(s):`, ""];
-  for (const entry of selected) {
-    const role = entry?.type === "assistant" ? "assistant" : entry?.type === "user" ? "you" : entry?.type || "event";
-    const parts2 = Array.isArray(entry?.content) ? entry.content : [];
+  const renderable = [];
+  for (const entry of Array.isArray(messages) ? messages : []) {
+    if (!entry || typeof entry !== "object") continue;
+    const parts2 = Array.isArray(entry.content) ? entry.content : [];
     const text = parts2.filter((part) => part?.type === "text").map((part) => String(part.text || "").trim()).filter(Boolean).join(" ").slice(0, 1200);
     const tools = parts2.filter((part) => part?.type === "tool").map((part) => {
       const state = part.state || {};
-      const name3 = state.tool || part.tool || part.name || "tool";
-      const input = JSON.stringify(state.input || part.input || {}).slice(0, 200);
-      return `${name3}(${input})`;
+      const name3 = String(state.tool || part.name || part.tool || "tool").replace(/[\s\x00-\x1f\x7f]+/g, " ").slice(0, 80);
+      let input = "";
+      try {
+        input = JSON.stringify(state.input ?? part.input ?? {}).replace(/[\s\x00-\x1f\x7f]+/g, " ").slice(0, 200);
+      } catch {
+        input = "{}";
+      }
+      return input && input !== "{}" ? `${name3}(${input})` : `${name3}()`;
     });
-    const body = [text, ...tools].filter(Boolean).join(" \xB7 ") || "(no text)";
-    lines.push(`[${role}] ${body}`);
+    const body = [text, ...tools].filter(Boolean).join(" \xB7 ");
+    if (!body) continue;
+    const role = entry.type === "assistant" ? "assistant" : entry.type === "user" ? "you" : String(entry.type || "event");
+    renderable.push(`[${role}] ${body}`);
   }
+  const selected = renderable.slice(-count);
+  if (!selected.length) return "No session messages are available yet.";
+  const lines = [`Last ${selected.length} message(s):`, "", ...selected];
   return lines.join("\n");
 }
 
@@ -110484,11 +110504,11 @@ function safeAddress(value3) {
   }
   return address;
 }
-function autocryptHeader(address, publicB64, preferEncryptMutual, lineWidth = 76) {
+function autocryptHeader(address, publicB64, preferEncryptMutual, lineWidth = 78) {
   const prefix = `addr=${safeAddress(address)}; ${preferEncryptMutual ? "prefer-encrypt=mutual; " : ""}keydata=`;
   return foldKeydata(prefix, publicB64, lineWidth);
 }
-function autocryptGossipHeader(address, publicB64, lineWidth = 76) {
+function autocryptGossipHeader(address, publicB64, lineWidth = 78) {
   return foldKeydata(`addr=${safeAddress(address)}; keydata=`, publicB64, lineWidth);
 }
 function unfold(value3) {
@@ -110584,21 +110604,50 @@ function publicKeyToBase64(value3) {
   if (!text.includes("-----BEGIN PGP PUBLIC KEY BLOCK-----")) return normalizeBase64(text);
   return armorToBase64(text);
 }
-function parseAutocryptHeader(rawValue, from) {
+function parseAutocryptValue(rawValue) {
   const value3 = unfold(rawValue);
   const attributes = /* @__PURE__ */ new Map();
   for (const part of value3.split(";")) {
-    const index3 = part.indexOf("=");
-    if (index3 < 0) continue;
-    const key5 = part.slice(0, index3).trim().toLowerCase();
-    const val = part.slice(index3 + 1).trim().replace(/^"(.*)"$/, "$1");
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const index3 = trimmed.indexOf("=");
+    if (index3 < 0) return void 0;
+    const key5 = trimmed.slice(0, index3).trim().toLowerCase();
+    const val = trimmed.slice(index3 + 1).trim().replace(/^"(.*)"$/, "$1");
+    if (!key5 || !["addr", "prefer-encrypt", "keydata"].includes(key5) && !key5.startsWith("_")) {
+      return void 0;
+    }
     attributes.set(key5, val);
   }
   const addr = String(attributes.get("addr") || "").trim().toLowerCase();
-  if (!addr || addr !== String(from || "").trim().toLowerCase()) return void 0;
   const keydata = normalizeBase64(attributes.get("keydata"));
-  if (!keydata) return void 0;
-  return { addr, keydata, preferEncrypt: attributes.get("prefer-encrypt") === "mutual" };
+  if (!addr || !keydata || !/^[A-Za-z0-9+/]+={0,2}$/.test(keydata)) return void 0;
+  const preference = String(attributes.get("prefer-encrypt") || "").trim().toLowerCase();
+  if (preference && preference !== "mutual" && preference !== "nopreference") return void 0;
+  return { addr, keydata, preferEncrypt: preference === "mutual" };
+}
+function parseAutocryptHeader(rawValue, from) {
+  const parsed = parseAutocryptValue(rawValue);
+  if (!parsed) return void 0;
+  if (parsed.addr !== String(from || "").trim().toLowerCase()) return void 0;
+  return parsed;
+}
+function parseAutocryptHeaders(values2, from) {
+  let result3;
+  for (const value3 of values2 || []) {
+    const parsed = parseAutocryptHeader(value3, from);
+    if (parsed) result3 = parsed;
+  }
+  return result3;
+}
+function parseAutocryptGossipHeaders(values2) {
+  const byAddress = /* @__PURE__ */ new Map();
+  for (const value3 of values2 || []) {
+    const parsed = parseAutocryptValue(value3);
+    if (!parsed || parsed.preferEncrypt) continue;
+    byAddress.set(parsed.addr, { ...parsed, preferEncrypt: false });
+  }
+  return [...byAddress.values()];
 }
 
 // src/crypto.js
@@ -110669,6 +110718,17 @@ async function validatePeerKeyUpdate(keydata, expectedFingerprint) {
   await key5.verifyPrimaryKey();
   for (const subkey of key5.getSubkeys()) await subkey.verify();
   return fingerprint;
+}
+async function hasUsableEncryptionKey(keydata) {
+  if (!keydata) return false;
+  try {
+    const key5 = await readPeerKey(keydata);
+    if (key5.isPrivate()) return false;
+    await key5.getEncryptionKey();
+    return true;
+  } catch {
+    return false;
+  }
 }
 async function encryptMime(bytes2, identity2, peerKeys) {
   const keys4 = [await readPeerKey(identity2.publicB64)];
@@ -136242,6 +136302,16 @@ var nodemailer_default = nodemailer;
 // src/mime.js
 var import_node_crypto11 = require("node:crypto");
 var CRLF2 = "\r\n";
+var HIDDEN_RECIPIENTS = '"hidden-recipients": ;';
+var OUTER_SUBJECT_PLACEHOLDER = "[...]";
+var OUTER_DATE_MAX_PAST_SECONDS = 6 * 24 * 60 * 60;
+function hasHeaderProtection(headers) {
+  const value3 = headers instanceof Map ? headers.get("content-type") : headers?.["content-type"];
+  return /(?:^|;)\s*hp\s*=/i.test(String(value3 || ""));
+}
+function randomizedOuterDate(now3 = Date.now()) {
+  return new Date(now3 - (0, import_node_crypto11.randomInt)(0, OUTER_DATE_MAX_PAST_SECONDS + 1) * 1e3).toUTCString();
+}
 function encodeHeader(value3) {
   const text = String(value3 || "");
   if (/^[\x20-\x7e]*$/.test(text)) return text;
@@ -136318,16 +136388,42 @@ function attachmentPart(attachment) {
     base64Lines(attachment.content)
   ].join("");
 }
+function outerHeaderProtection({ from, to, subjectHeader, date, messageIdHeader }) {
+  return [
+    ...from ? [`HP-Outer: From: ${safeHeaderValue(from, 320)}`] : [],
+    ...date ? [`HP-Outer: Date: ${safeHeaderValue(date, 128)}`] : [],
+    ...messageIdHeader ? [`HP-Outer: Message-ID: ${safeHeaderValue(messageIdHeader, 512)}`] : [],
+    ...subjectHeader ? [`HP-Outer: Subject: ${safeHeaderValue(subjectHeader, 1e3)}`] : [],
+    ...to ? [`HP-Outer: To: ${safeHeaderValue(to, 320)}`] : []
+  ];
+}
 function buildInnerMime({
   text,
   attachments = [],
   headers: extraHeaders = [],
   protectedHeaders = false
 }) {
+  const protection = protectedHeaders ? '; protected-headers="v1"; hp="cipher"' : "";
+  if (!attachments.length) {
+    const contentType2 = `text/plain; charset=utf-8${protection}`;
+    const body2 = Buffer.from(base64Lines(Buffer.from(text || "", "utf8")), "ascii");
+    const headers2 = [
+      ...extraHeaders.map(safeHeaderLine).filter(Boolean),
+      `MIME-Version: 1.0`,
+      `Content-Type: ${contentType2}`,
+      `Content-Transfer-Encoding: base64`,
+      "",
+      ""
+    ].join(CRLF2);
+    return {
+      contentType: contentType2,
+      body: body2,
+      entity: Buffer.concat([Buffer.from(headers2, "utf8"), body2])
+    };
+  }
   const boundary = `opencode-${(0, import_node_crypto11.randomUUID)()}`;
   const parts2 = [textPart(text), ...attachments.map(attachmentPart)];
   const body = parts2.map((part) => `--${boundary}${CRLF2}${part}${CRLF2}`).join("") + `--${boundary}--${CRLF2}`;
-  const protection = protectedHeaders ? '; protected-headers="v1"; hp="cipher"' : "";
   const contentType = `multipart/mixed; boundary="${boundary}"${protection}`;
   const headers = [
     ...extraHeaders.map(safeHeaderLine).filter(Boolean),
@@ -136342,37 +136438,39 @@ function buildInnerMime({
     entity: Buffer.concat([Buffer.from(headers, "utf8"), Buffer.from(body, "utf8")])
   };
 }
-function buildReadReceiptMime({ originalMessageID, recipient = "" }) {
+function buildReadReceiptMime({ originalMessageID, headers = [], protectedHeaders = false }) {
   const boundary = `opencode-mdn-${(0, import_node_crypto11.randomUUID)()}`;
   const original = String(originalMessageID || "").trim().replace(/^<|>$/g, "").replace(/[\r\n]/g, "");
-  const finalRecipient = String(recipient || "").trim().replace(/[\r\n]/g, "");
   const fields = [
-    "Reporting-UA: opencode-autocrypt-bridge",
-    ...finalRecipient ? [`Final-Recipient: rfc822; ${finalRecipient}`] : [],
     `Original-Message-ID: <${original}>`,
     "Disposition: manual-action/MDN-sent-automatically; displayed"
   ].join(CRLF2);
   const body = [
     `--${boundary}`,
-    "Content-Type: text/plain; charset=utf-8",
-    "Content-Transfer-Encoding: 7bit",
+    "Content-Type: text/plain",
     "",
     "This is a receipt notification.",
     `--${boundary}`,
     "Content-Type: message/disposition-notification",
-    "Content-Transfer-Encoding: 7bit",
     "",
     fields,
     "",
     `--${boundary}--`,
     ""
   ].join(CRLF2);
-  const contentType = `multipart/report; report-type=disposition-notification; boundary="${boundary}"`;
-  const headers = `MIME-Version: 1.0${CRLF2}Content-Type: ${contentType}${CRLF2}${CRLF2}`;
+  const protection = protectedHeaders ? '; protected-headers="v1"; hp="cipher"' : "";
+  const contentType = `multipart/report; report-type=disposition-notification; boundary="${boundary}"${protection}`;
+  const headerLines = [
+    ...headers.map(safeHeaderLine).filter(Boolean),
+    "MIME-Version: 1.0",
+    `Content-Type: ${contentType}`,
+    "",
+    ""
+  ].join(CRLF2);
   return {
     contentType,
     body: Buffer.from(body, "utf8"),
-    entity: Buffer.concat([Buffer.from(headers, "utf8"), Buffer.from(body, "utf8")])
+    entity: Buffer.concat([Buffer.from(headerLines, "utf8"), Buffer.from(body, "utf8")])
   };
 }
 function buildPgpMime(armored) {
@@ -136408,23 +136506,27 @@ function buildMail({
   headers = [],
   from,
   autocryptAddress,
-  date
+  date,
+  toHeader,
+  chatVersion = true,
+  bridgeMarker = true,
+  includeThread = true
 }) {
   const fromAddress2 = safeHeaderValue(from || formatMailbox(cfg.displayName, cfg.address), 320);
   const toAddress = safeHeaderValue(to, 320);
   const replyId = headerMessageId(inReplyTo);
   const headerLines = [
     `From: ${fromAddress2}`,
-    `To: <${toAddress}>`,
+    `To: ${toHeader ? safeHeaderValue(toHeader, 320) : `<${toAddress}>`}`,
     `Subject: ${encodeHeader(safeHeaderValue(subject, 1e3))}`,
     `Date: ${date || (/* @__PURE__ */ new Date()).toUTCString()}`,
     `Message-ID: ${headerMessageId(messageId)}`,
-    ...replyId ? [`In-Reply-To: ${replyId}`, `References: ${replyId}`] : [],
+    ...includeThread && replyId ? [`In-Reply-To: ${replyId}`, `References: ${replyId}`] : [],
     ...publicB64 ? [`Autocrypt: ${autocryptHeader(autocryptAddress || cfg.address, publicB64, cfg.key.preferEncryptMutual)}`] : [],
     // Display-compatibility marker only. It is not a handshake signal and
     // never enables invite-protocol behavior.
-    "Chat-Version: 1.0",
-    "X-OpenCode-Autocrypt-Bridge: 1",
+    ...chatVersion ? ["Chat-Version: 1.0"] : [],
+    ...bridgeMarker ? ["X-OpenCode-Autocrypt-Bridge: 1"] : [],
     ...headers.map(safeHeaderLine).filter(Boolean),
     "MIME-Version: 1.0",
     `Content-Type: ${safeHeaderValue(contentType)}`,
@@ -136487,7 +136589,7 @@ function decodeTransferEncoding(value3, encoding) {
   }
   return text;
 }
-function parseDispositionNotification(raw) {
+function parseDispositionReport(raw) {
   const text = (Buffer.isBuffer(raw) ? raw.toString("latin1") : String(raw || "")).replace(/\r\n/g, "\n");
   const separator = text.indexOf("\n\n");
   if (separator < 0) return void 0;
@@ -136518,10 +136620,20 @@ function parseDispositionNotification(raw) {
     result3 = {
       disposition,
       action,
-      originalMessageID: String(fields.get("original-message-id") || headers.get("in-reply-to") || "")
+      originalMessageID: String(fields.get("original-message-id") || headers.get("in-reply-to") || ""),
+      additionalMessageIDs: String(fields.get("additional-message-ids") || "")
     };
   }
   return result3;
+}
+function parseDispositionNotification(raw) {
+  const report = parseDispositionReport(raw);
+  if (!report) return void 0;
+  return {
+    disposition: report.disposition,
+    action: report.action,
+    originalMessageID: report.originalMessageID
+  };
 }
 function extractArmored(raw) {
   const text = Buffer.isBuffer(raw) ? raw.toString("utf8") : String(raw);
@@ -136984,7 +137096,7 @@ async function parseIncoming(raw, cfg, identity2, log2, pinned = cfg.pinned || {
   if (pinned.contact && sender && sender !== pinned.contact) {
     throw new Error(`message from ${sender} does not match pinned contact ${pinned.contact}`);
   }
-  const outerAutocrypt = parseAutocryptHeader(rawHeaders.get("autocrypt"), sender);
+  const outerAutocrypt = parseAutocryptHeaders(headerValues(raw, "autocrypt"), sender);
   let entity = raw;
   let signatureVerified = false;
   let verificationKeyB64 = pinned.keyB64 || "";
@@ -137001,7 +137113,12 @@ async function parseIncoming(raw, cfg, identity2, log2, pinned = cfg.pinned || {
     throw new Error("plaintext message rejected because AC_REQUIRE_ENCRYPTED is enabled");
   }
   const innerHeaders = parseRawHeaders(entity);
-  const receiptSources = encrypted ? [entity] : [raw, entity];
+  const protectedRoot = hasHeaderProtection(innerHeaders);
+  if (encrypted && protectedRoot && !String(innerHeaders.get("from") || "").trim()) {
+    throw new Error("protected message has no inner From header");
+  }
+  const receiptSources = encrypted || protectedRoot ? [entity] : [raw, entity];
+  const chatReceiptRequested = receiptSources.some((source) => headerValues(source, "chat-disposition-notification-to").length > 0);
   const receiptAddresses = receiptSources.flatMap((source) => [
     ...headerValues(source, "chat-disposition-notification-to"),
     ...headerValues(source, "disposition-notification-to")
@@ -137010,14 +137127,37 @@ async function parseIncoming(raw, cfg, identity2, log2, pinned = cfg.pinned || {
     return String(match9?.[1] || match9?.[2] || "").trim().toLowerCase();
   })).filter(Boolean);
   const receiptTargets = [cfg.address, sender].filter(Boolean).map((value3) => String(value3).toLowerCase());
-  const wantsReceipt = receiptAddresses.some((address) => receiptTargets.includes(address));
+  const wantsReceipt = chatReceiptRequested || receiptAddresses.some((address) => receiptTargets.includes(address));
   const receiptTarget = receiptAddresses.find((address) => address === sender) || sender;
   const receipt = parseDispositionNotification(entity);
   const parsed = await simple_parser_default(entity, { skipHtmlToText: true, skipTextToHtml: true });
-  const innerAutocrypt = parseAutocryptHeader(
-    innerHeaders.get("autocrypt"),
-    parsed.from?.value?.[0]?.address?.toLowerCase() || sender
+  const subject = safeHeaderValue(parsed.subject || "", 1e3);
+  const report = parseDispositionReport(entity);
+  const keyupdate = Boolean(
+    report && String(report.disposition || "").trim().toLowerCase() === "automatic-action/mdn-sent-automatically; processed" && !String(report.originalMessageID || "").trim() && !String(report.additionalMessageIDs || "").trim() && subject.trim().toLowerCase() === "keyupdate"
   );
+  const innerFrom = parsed.from?.value?.[0]?.address?.toLowerCase() || sender;
+  let innerAutocrypt = parseAutocryptHeaders(headerValues(entity, "autocrypt"), innerFrom);
+  if (!innerAutocrypt && keyupdate) {
+    const attachment = (parsed.attachments || []).find((entry) => /application\/(?:pgp-keys|x-pgp-keys)/i.test(String(entry.contentType || "")) || /\.(?:asc|key)$/i.test(String(entry.filename || "")));
+    if (attachment?.content) {
+      try {
+        const bytes2 = Buffer.from(attachment.content);
+        const text = bytes2.toString("utf8").trim();
+        let keydata = "";
+        if (text.includes("-----BEGIN PGP PUBLIC KEY BLOCK-----")) {
+          keydata = publicKeyToBase64(text);
+        } else if (/^[A-Za-z0-9+/\s]+={0,2}$/.test(text) && text.length > 64) {
+          keydata = text.replace(/\s+/g, "");
+        } else {
+          keydata = bytes2.toString("base64");
+        }
+        if (keydata) innerAutocrypt = { addr: innerFrom, keydata, preferEncrypt: false };
+      } catch {
+        innerAutocrypt = void 0;
+      }
+    }
+  }
   if (encrypted && innerAutocrypt && outerAutocrypt && innerAutocrypt.keydata !== outerAutocrypt.keydata) {
     throw new Error("conflicting outer and inner Autocrypt keys");
   }
@@ -137039,7 +137179,11 @@ async function parseIncoming(raw, cfg, identity2, log2, pinned = cfg.pinned || {
       throw new Error(`Autocrypt key fingerprint does not match pinned fingerprint ${pinned.fingerprint}`);
     }
     if (pinned.keyB64 && autocryptKey && autocryptKey !== pinned.keyB64) {
-      throw new Error("Autocrypt key does not match the configured pinned contact key");
+      try {
+        await validatePeerKeyUpdate(autocryptKey, pinned.fingerprint);
+      } catch (error3) {
+        throw new Error(`Autocrypt key changed from the already pinned contact key: ${error3.message}`);
+      }
     }
     if (knownKeyB64 && autocryptKey && autocryptKey !== knownKeyB64) {
       try {
@@ -137067,17 +137211,14 @@ async function parseIncoming(raw, cfg, identity2, log2, pinned = cfg.pinned || {
   const plannedAttachments = planInboundAttachments(cfg, parsed.attachments, log2);
   const attachments = options2.persistAttachments === false ? plannedAttachments : await saveInboundAttachments(cfg, plannedAttachments, messageId, log2);
   const secureJoin = secureJoinFrom(rawHeaders, innerHeaders, !encrypted);
-  const gossip = [
-    ...headerValues(raw, "autocrypt-gossip"),
-    ...headerValues(entity, "autocrypt-gossip")
-  ];
+  const gossip = encrypted && signatureVerified ? headerValues(entity, "autocrypt-gossip") : [];
   return {
     from,
     fromName: safeDisplayName(parsed.from?.value?.[0]?.name),
     messageId,
     inReplyTo: cleanInboundId(encrypted ? parsed.inReplyTo : parsed.inReplyTo || rawHeaders.get("in-reply-to")),
     references,
-    subject: safeHeaderValue(parsed.subject || "", 1e3),
+    subject,
     text: parsed.text || "",
     html: typeof parsed.html === "string" ? parsed.html : "",
     attachments,
@@ -137088,7 +137229,8 @@ async function parseIncoming(raw, cfg, identity2, log2, pinned = cfg.pinned || {
     gossip,
     wantsReceipt,
     receiptTarget,
-    mdn: receipt
+    mdn: receipt,
+    keyupdate
   };
 }
 
@@ -137113,6 +137255,10 @@ function parseSessionCommand(text) {
   if (!match9) return null;
   const command = COMMAND_ALIASES[match9[1].toLowerCase()] || match9[1].toLowerCase();
   const argument = String(match9[2] || "").trim();
+  if (command === "queue" || command === "steer") {
+    const instruction = [argument, lines.slice(first2 + 1).join("\n").trim()].filter(Boolean).join("\n").trim();
+    return { command, argument: instruction, rest: instruction };
+  }
   if (SIMPLE_COMMANDS.has(command)) return { command, argument: "", rest: "" };
   if (command === "use") {
     const [id2, ...rest2] = argument.split(/\s+/);
@@ -137214,6 +137360,8 @@ function formatSessionDirectory(catalog, boundSessionID = "", emailDisabled = fa
   lines.push("  !sessions                 list projects and numbered sessions");
   lines.push("  !use <#n|session-id>      continue this email thread in that session");
   lines.push("  !session <#n|session-id>  alias for !use");
+  lines.push("  !queue <instruction>      queue an instruction behind the current run");
+  lines.push("  !steer <instruction>      steer an instruction into the active run");
   lines.push("  !new <title> in <project> create a session in a listed project");
   lines.push("  !default                  return this thread to the email-bound session");
   lines.push("  !status                   show the current bridge binding");
@@ -137319,10 +137467,18 @@ var BRIDGE_WATCH_EVENTS = [
   "form.cancelled",
   "session.status",
   "session.idle",
+  "session.inbox.delivered",
   "session.text.delta",
+  "session.reasoning.delta",
+  "session.execution.started",
   "session.execution.succeeded",
   "session.execution.failed",
-  "session.step.failed"
+  "session.step.started",
+  "session.step.ended",
+  "session.step.failed",
+  "session.tool.called",
+  "session.tool.success",
+  "session.tool.failed"
 ];
 async function loadState(ctx) {
   const stored = await ctx.storage.get(STATE_KEY);
@@ -137480,7 +137636,7 @@ async function createBridge(ctx, cfg, options2 = {}) {
   };
   const sender = options2.sender || createSender(cfg);
   const queues = /* @__PURE__ */ new Map();
-  const inFlight = /* @__PURE__ */ new Set();
+  const inFlight = /* @__PURE__ */ new Map();
   const sessionStatus = /* @__PURE__ */ new Map();
   const lastWatchNotify = /* @__PURE__ */ new Map();
   const progress = /* @__PURE__ */ new Map();
@@ -137495,6 +137651,7 @@ async function createBridge(ctx, cfg, options2 = {}) {
   let flushingOutbox = false;
   const announcedDecisions = /* @__PURE__ */ new Set();
   const announcingQuestions = /* @__PURE__ */ new Set();
+  const deliveredInboxes = /* @__PURE__ */ new Set();
   let started = false;
   let lastInboundSummary = "";
   const debugEnabled = Boolean(cfg.debug);
@@ -138332,16 +138489,180 @@ async function createBridge(ctx, cfg, options2 = {}) {
     while (shared < final.length && shared < mailed.length && final[shared] === mailed[shared]) shared += 1;
     return final.slice(shared).trim();
   }
+  function activePrompts(sessionID) {
+    return progress.get(sessionID) || [];
+  }
+  function progressSink(sessionID) {
+    const list2 = activePrompts(sessionID);
+    for (let i = list2.length - 1; i >= 0; i -= 1) {
+      if (list2[i]?.acceptDeltas !== false) return list2[i];
+    }
+    return null;
+  }
+  function progressInterval() {
+    const configured = Number(cfg.remote.progressIntervalMs);
+    return Number.isFinite(configured) && configured >= 0 ? configured : 2e4;
+  }
+  function registerProgress(active) {
+    const list2 = activePrompts(active.sessionID).slice();
+    list2.push(active);
+    progress.set(active.sessionID, list2);
+    startProgressTimer(active);
+  }
+  function unregisterProgress(active) {
+    if (!active) return;
+    if (active.timer) {
+      clearInterval(active.timer);
+      active.timer = null;
+    }
+    const list2 = activePrompts(active.sessionID);
+    if (!list2.includes(active)) return;
+    const next = list2.filter((entry) => entry !== active);
+    if (next.length) progress.set(active.sessionID, next);
+    else progress.delete(active.sessionID);
+  }
+  function startProgressTimer(active) {
+    if (active.sendProgress === false) return;
+    const interval = progressInterval();
+    if (!Number.isFinite(interval) || interval <= 0) return;
+    active.timer = setInterval(() => {
+      if (retired || controller.signal.aborted) return;
+      if (progressSink(active.sessionID) !== active) return;
+      if (active.sendProgress === false || active.sending || active.acceptDeltas === false) return;
+      if (!active.activity) active.activity = "Still working\u2026";
+      void maybeSendProgress(active, { activityOnly: true }).catch((error3) => {
+        debug("progress", "failed", `session=${active.sessionID} error=${error3?.message || error3}`);
+      });
+    }, Math.max(1e3, Math.min(interval, 6e4)));
+    active.timer.unref?.();
+  }
+  function handleInboxDelivered(data = {}) {
+    const sessionID = String(data.sessionID || "");
+    const inboxID = String(data.inboxID || "");
+    if (!sessionID || !inboxID) return;
+    deliveredInboxes.add(inboxID);
+    pruneSet(deliveredInboxes);
+    for (const active of activePrompts(sessionID)) {
+      if (active.promptId === inboxID || active.userMessageID === inboxID) {
+        active.awaitingDelivery = false;
+        active.acceptDeltas = true;
+        debug("event", "inbox-delivered", `session=${sessionID} inboxID=${inboxID}`);
+      }
+    }
+  }
+  function progressActivityLabel(event) {
+    const data = event.data || {};
+    switch (event.type) {
+      case "session.tool.called": {
+        const raw = data.name || data.tool || data.native?.name || data.native?.tool || "";
+        const name3 = String(raw).replace(/[\s\x00-\x1f\x7f]+/g, " ").trim().slice(0, 60);
+        return name3 ? `Running tool ${name3}\u2026` : "Running a tool\u2026";
+      }
+      case "session.tool.success":
+        return "Tool call completed.";
+      case "session.tool.failed":
+        return "Tool call failed; continuing\u2026";
+      case "session.step.started":
+        return "Starting the next step\u2026";
+      case "session.step.ended":
+        return "Step completed.";
+      case "session.execution.started":
+        return "Starting work\u2026";
+      case "session.reasoning.delta":
+        return "Thinking\u2026";
+      default:
+        return "";
+    }
+  }
+  async function handleProgressActivity(event) {
+    if (emailDisabled()) return;
+    const data = event.data || {};
+    const sessionID = String(data.sessionID || "");
+    const label = progressActivityLabel(event);
+    const active = progressSink(sessionID);
+    if (!active || !label) return;
+    if (active.acceptDeltas === false || active.sendProgress === false) return;
+    const changed = active.activity !== label;
+    if (active.lastActivityLabel !== label) {
+      active.lastActivityLabel = label;
+      debug("event", "activity", `type=${event.type} session=${sessionID} label=${label}`);
+    }
+    active.activity = label;
+    if (!changed) return;
+    await maybeSendProgress(active);
+  }
+  async function maybeSendProgress(active, { activityOnly = false } = {}) {
+    if (!active || active.sendProgress === false || active.acceptDeltas === false || active.sending) return;
+    if (progressSink(active.sessionID) !== active) return;
+    const interval = progressInterval();
+    const now3 = Date.now();
+    const elapsed = now3 - active.lastSentAt;
+    if (elapsed < interval) {
+      debug("progress", "throttled", `session=${active.sessionID} elapsedMs=${elapsed} intervalMs=${interval}`);
+      return;
+    }
+    const cut = active.text.length;
+    const chunk = active.text.slice(active.sentLength, cut).trim();
+    let progressText = "";
+    let sentText = false;
+    if (chunk) {
+      progressText = chunk;
+      sentText = true;
+    } else if (active.activity) {
+      progressText = active.activity;
+    } else if (activityOnly) {
+      progressText = "Still working\u2026";
+    }
+    if (!progressText) return;
+    active.sending = true;
+    try {
+      debug(
+        "progress",
+        "sending",
+        `session=${active.sessionID} kind=${sentText ? "text" : "activity"} chars=${progressText.length} total=${cut} preview="${responsePreview(progressText, 120)}"`
+      );
+      const progressHeaders = ["X-OpenCode-Notice: progress"];
+      if (active.debugSelfTest) progressHeaders.push(`X-OpenCode-Debug-Progress: ${active.debugSelfTest}`);
+      await transmit({
+        to: active.from,
+        sessionID: active.sessionID,
+        inReplyTo: active.inReplyTo,
+        subject: active.subject,
+        headers: progressHeaders,
+        text: `[Working on ${active.sessionID}\u2026]
+
+${progressText}`,
+        allowSelf: Boolean(active.allowSelf),
+        peerKey: active.allowSelf ? active.peerKey : ""
+      });
+      if (sentText) active.sentLength = cut;
+      active.activity = "";
+      active.lastSentAt = Date.now();
+      active.sentWorking = true;
+      debug(
+        "progress",
+        "sent",
+        `session=${active.sessionID} kind=${sentText ? "text" : "activity"} chars=${progressText.length} sentTotal=${active.sentLength}`
+      );
+    } catch (error3) {
+      debug("progress", "failed", `session=${active.sessionID} error=${error3?.message || error3}`);
+      throw error3;
+    } finally {
+      active.sending = false;
+    }
+  }
   async function handleProgressEvent(event) {
     if (emailDisabled()) return;
     const data = event.data || {};
     const sessionID = String(data.sessionID || "");
-    const active = progress.get(sessionID);
+    const active = progressSink(sessionID);
     if (!active || String(data.field || "text") !== "text") {
       if (sessionID && !deltaIgnoredLogged.has(sessionID)) {
         deltaIgnoredLogged.add(sessionID);
         pruneSet(deltaIgnoredLogged);
-        debug("event", "delta-ignored", `session=${sessionID} reason=${active ? "non-text-field" : "no-active-prompt-buffer"}`);
+        const waiting = activePrompts(sessionID).some((entry) => entry.acceptDeltas === false);
+        const reason = waiting ? "awaiting-queued-delivery" : active ? "non-text-field" : "no-active-prompt-buffer";
+        debug("event", "delta-ignored", `session=${sessionID} reason=${reason}`);
       }
       return;
     }
@@ -138372,48 +138693,12 @@ async function createBridge(ctx, cfg, options2 = {}) {
     pruneMap(deltaDebug);
     deltaDebug.set(sessionID, deltaLog);
     if (active.sendProgress === false || active.sending) return;
-    const configuredInterval = Number(cfg.remote.progressIntervalMs);
-    const interval = Number.isFinite(configuredInterval) && configuredInterval >= 0 ? configuredInterval : 2e4;
-    const now3 = Date.now();
-    const elapsed = now3 - active.lastSentAt;
-    if (elapsed < interval) {
-      debug("progress", "throttled", `session=${sessionID} elapsedMs=${elapsed} intervalMs=${interval}`);
-      return;
-    }
-    const cut = active.text.length;
-    const chunk = active.text.slice(active.sentLength, cut).trim();
-    if (!chunk) return;
-    active.sending = true;
-    try {
-      debug("progress", "sending", `session=${sessionID} chars=${chunk.length} total=${cut} preview="${responsePreview(chunk, 120)}"`);
-      const progressHeaders = ["X-OpenCode-Notice: progress"];
-      if (active.debugSelfTest) progressHeaders.push(`X-OpenCode-Debug-Progress: ${active.debugSelfTest}`);
-      await transmit({
-        to: active.from,
-        sessionID,
-        inReplyTo: active.inReplyTo,
-        subject: active.subject,
-        headers: progressHeaders,
-        text: `[Working on ${sessionID}\u2026]
-
-${chunk}`,
-        allowSelf: Boolean(active.allowSelf),
-        peerKey: active.allowSelf ? active.peerKey : ""
-      });
-      active.sentLength = cut;
-      active.lastSentAt = Date.now();
-      debug("progress", "sent", `session=${sessionID} chars=${chunk.length} sentTotal=${active.sentLength}`);
-    } catch (error3) {
-      debug("progress", "failed", `session=${sessionID} error=${error3?.message || error3}`);
-      throw error3;
-    } finally {
-      active.sending = false;
-    }
+    await maybeSendProgress(active);
   }
   async function handleEvent(event) {
     if (retired || controller.signal.aborted) return;
     const data = event.data || {};
-    if (event.type !== "session.text.delta") {
+    if (event.type !== "session.text.delta" && event.type !== "session.reasoning.delta") {
       debug("event", "received", `type=${event.type} session=${data.sessionID || ""}`);
     }
     switch (event.type) {
@@ -138427,8 +138712,18 @@ ${chunk}`,
         return handleFormSettled(data, "form.replied");
       case "form.cancelled":
         return handleFormSettled(data, "form.cancelled");
+      case "session.inbox.delivered":
+        return handleInboxDelivered(data);
       case "session.text.delta":
         return handleProgressEvent(event);
+      case "session.reasoning.delta":
+      case "session.tool.called":
+      case "session.tool.success":
+      case "session.tool.failed":
+      case "session.step.started":
+      case "session.step.ended":
+      case "session.execution.started":
+        return handleProgressActivity(event);
       case "session.status":
       case "session.idle":
       case "session.execution.succeeded":
@@ -138507,11 +138802,50 @@ ${chunk}`,
     }
     return { learned, establishedNow };
   }
+  async function learnGossip(from, values2, directAutocrypt) {
+    if (!values2?.length) return;
+    for (const entry of parseAutocryptGossipHeaders(values2)) {
+      if (!entry?.addr || !entry.keydata || !allowed(entry.addr)) continue;
+      if (entry.addr === from && directAutocrypt?.keydata && entry.keydata !== directAutocrypt.keydata) continue;
+      const existing = state.data.peers[entry.addr];
+      if (existing?.keydata === entry.keydata) continue;
+      if (cfg.pinned.fingerprint && entry.addr === cfg.pinned.contact) {
+        try {
+          await validatePeerKeyUpdate(entry.keydata, cfg.pinned.fingerprint);
+        } catch (error3) {
+          debug("trust", "gossip-rejected", `addr=${entry.addr} reason=${error3.message}`);
+          continue;
+        }
+      } else {
+        try {
+          await validatePublicKey(entry.keydata);
+        } catch {
+          continue;
+        }
+      }
+      state.data.peers[entry.addr] = {
+        keydata: entry.keydata,
+        preferEncrypt: false,
+        seenAt: Date.now(),
+        autocrypt: true,
+        gossip: true
+      };
+      await state.save();
+      debug("trust", "gossip-learn", `addr=${entry.addr} by=${from}`);
+      log2(`Learned Autocrypt-Gossip key for ${entry.addr}`);
+    }
+  }
+  async function firstUsableEncryptionKey(...candidates) {
+    for (const candidate of candidates) {
+      if (await hasUsableEncryptionKey(candidate)) return candidate;
+    }
+    return "";
+  }
   async function protect(inner, to, encrypt2 = true, explicitPeerKey = "") {
     let body = inner.body;
     let contentType = inner.contentType;
-    const peerKey = explicitPeerKey || cfg.pinned.keyB64 || state.data.peers[to]?.keydata;
     if (!encrypt2) return { body, contentType };
+    const peerKey = explicitPeerKey || await firstUsableEncryptionKey(state.data.peers[to]?.keydata, cfg.pinned.keyB64);
     if (!peerKey) {
       throw new Error(`No trusted OpenPGP key for ${to}; refusing to send unencrypted mail`);
     }
@@ -138654,22 +138988,35 @@ ${chunk}`,
     const domain = cfg.address.split("@")[1] || "localhost";
     const messageId = `${Date.now()}.${(0, import_node_crypto13.randomUUID)()}@${domain}`;
     const date = (/* @__PURE__ */ new Date()).toUTCString();
+    const outerDate = randomizedOuterDate();
     const baseSubject = subject || (inReplyTo ? `Re: Message from ${cfg.displayName}` : `Message from ${cfg.displayName}`);
     const finalSubject = withSessionSubject(baseSubject, sessionID);
     const subjectHeader = encodeHeader(safeHeaderValue(finalSubject, 1e3));
     const replyId = headerMessageId(inReplyTo);
-    const receiptHeaders = cfg.remote?.readReceipts === false ? [] : [
+    const receiptHeaders = encrypt2 && cfg.remote?.readReceipts !== false ? [
       // RFC 8098 for ordinary mail clients; Delta Chat reads the Chat- form.
+      // Both stay in the protected inner headers on encrypted mail.
       `Disposition-Notification-To: ${cfg.address}`,
       `Chat-Disposition-Notification-To: ${cfg.address}`
-    ];
+    ] : [];
+    const idHeader = headerMessageId(messageId);
+    const realTo = `<${to}>`;
+    const autocryptInner = encrypt2 ? [`Autocrypt: ${autocryptHeader(cfg.address, identity2.publicB64, cfg.key.preferEncryptMutual)}`] : [];
     const innerHeaders = encrypt2 ? [
       `From: ${formatMailbox(cfg.displayName, cfg.address)}`,
-      `To: <${to}>`,
+      `To: ${realTo}`,
       `Subject: ${subjectHeader}`,
       `Date: ${date}`,
-      `Message-ID: ${headerMessageId(messageId)}`,
+      `Message-ID: ${idHeader}`,
+      ...outerHeaderProtection({
+        from: cfg.address,
+        to: HIDDEN_RECIPIENTS,
+        subjectHeader: OUTER_SUBJECT_PLACEHOLDER,
+        date: outerDate,
+        messageIdHeader: idHeader
+      }),
       ...replyId ? [`In-Reply-To: ${replyId}`, `References: ${replyId}`] : [],
+      ...autocryptInner,
       "Chat-Version: 1.0",
       ...receiptHeaders,
       ...headers
@@ -138688,14 +139035,21 @@ ${chunk}`,
     const raw = buildMail({
       cfg,
       to,
-      subject: finalSubject,
+      subject: encrypt2 ? OUTER_SUBJECT_PLACEHOLDER : finalSubject,
+      toHeader: encrypt2 ? HIDDEN_RECIPIENTS : void 0,
       inReplyTo,
       messageId,
-      date,
-      publicB64: identity2.publicB64,
+      date: encrypt2 ? outerDate : date,
+      // Encrypted mail carries From and Autocrypt inside the protected MIME
+      // root; the outer From is the bare address required by Delta Chat.
+      from: encrypt2 ? cfg.address : void 0,
+      publicB64: encrypt2 ? void 0 : identity2.publicB64,
       contentType: protectedBody.contentType,
       body: protectedBody.body,
-      headers: [...headers, ...receiptHeaders]
+      headers: encrypt2 ? [] : [...headers, ...receiptHeaders],
+      chatVersion: !encrypt2,
+      bridgeMarker: !encrypt2,
+      includeThread: !encrypt2
     });
     const encrypted = protectedBody.contentType.includes("encrypted");
     if (retired || controller.signal.aborted || leaseAttempted && !leaseHeld) {
@@ -138749,29 +139103,63 @@ ${chunk}`,
   }
   async function sendReadReceipt(to, originalMessageID) {
     if (cfg.remote?.readReceipts === false) return;
-    const finalRecipient = String(cfg.address || "").replace(/[\r\n]/g, "");
-    const receipt = buildReadReceiptMime({ originalMessageID, recipient: finalRecipient });
-    const protectedBody = await protect(receipt, to);
     const domain = cfg.address.split("@")[1] || "localhost";
     const messageId = `${Date.now()}.${(0, import_node_crypto13.randomUUID)()}@${domain}`;
+    const idHeader = headerMessageId(messageId);
+    const date = (/* @__PURE__ */ new Date()).toUTCString();
+    const outerDate = randomizedOuterDate();
+    const subject = "Receipt Notification";
+    const subjectHeader = encodeHeader(safeHeaderValue(subject, 1e3));
     const id2 = normalizeMessageId(originalMessageID).replace(/[\r\n]/g, "");
-    const raw = buildMail({
-      cfg,
-      to,
-      subject: "Receipt Notification",
-      messageId,
-      publicB64: identity2.publicB64,
-      contentType: protectedBody.contentType,
-      body: protectedBody.body,
+    let recipient = to;
+    let peerKey = await firstUsableEncryptionKey(state.data.peers[to]?.keydata, cfg.pinned.keyB64);
+    if (!peerKey) {
+      recipient = cfg.address;
+      peerKey = identity2.publicB64;
+    }
+    const realTo = `<${recipient}>`;
+    const receipt = buildReadReceiptMime({
+      originalMessageID,
+      protectedHeaders: true,
       headers: [
+        `From: ${formatMailbox(cfg.displayName, cfg.address)}`,
+        `To: ${realTo}`,
+        `Subject: ${subjectHeader}`,
+        `Date: ${date}`,
+        `Message-ID: ${idHeader}`,
+        ...outerHeaderProtection({
+          from: cfg.address,
+          to: HIDDEN_RECIPIENTS,
+          subjectHeader: OUTER_SUBJECT_PLACEHOLDER,
+          date: outerDate,
+          messageIdHeader: idHeader
+        }),
+        `Autocrypt: ${autocryptHeader(cfg.address, identity2.publicB64, cfg.key.preferEncryptMutual)}`,
+        "Chat-Version: 1.0",
         "Auto-Submitted: auto-replied",
         `X-OpenCode-Read-Receipt: ${id2}`
       ]
     });
-    debug("receipt", "send", `to=${to} originalMessageID=${id2} bytes=${raw.length}`);
-    await sender.send(raw, to, { envelopeFrom: "" });
-    debug("receipt", "sent", `to=${to} originalMessageID=${id2}`);
-    log2(`Sent read receipt to ${to} for ${id2}`);
+    const protectedBody = await protect(receipt, recipient, true, peerKey);
+    const raw = buildMail({
+      cfg,
+      to: recipient,
+      subject: OUTER_SUBJECT_PLACEHOLDER,
+      toHeader: HIDDEN_RECIPIENTS,
+      date: outerDate,
+      messageId,
+      from: cfg.address,
+      contentType: protectedBody.contentType,
+      body: protectedBody.body,
+      headers: [],
+      chatVersion: false,
+      bridgeMarker: false,
+      includeThread: false
+    });
+    debug("receipt", "send", `to=${recipient} originalMessageID=${id2} selfOnly=${recipient !== to} bytes=${raw.length}`);
+    await sender.send(raw, recipient, { envelopeFrom: "" });
+    debug("receipt", "sent", `to=${recipient} originalMessageID=${id2}`);
+    log2(`Sent read receipt to ${recipient}${recipient !== to ? " (self only)" : ""} for ${id2}`);
   }
   async function handleReadReceipt(from, receipt) {
     const action = String(receipt?.action || "").trim().toLowerCase();
@@ -138975,44 +139363,69 @@ ${chunk}`,
     return getStatus();
   }
   async function sendSecureJoinRequestPubkey(to, auth) {
+    const messageId = `${Date.now()}.${(0, import_node_crypto13.randomUUID)()}@${cfg.address.split("@")[1] || "localhost"}`;
+    const idHeader = headerMessageId(messageId);
+    const date = (/* @__PURE__ */ new Date()).toUTCString();
+    const outerDate = randomizedOuterDate();
+    const subjectHeader = encodeHeader(safeHeaderValue("Secure-Join", 1e3));
     const inner = buildInnerMime({
       text: "Secure-Join",
+      protectedHeaders: true,
       headers: [
-        `From: <${cfg.address}>`,
-        `To: <${to}>`,
-        "Subject: Secure-Join",
+        `To: ${HIDDEN_RECIPIENTS}`,
+        `Date: ${date}`,
+        `Message-ID: ${idHeader}`,
+        `Subject: ${subjectHeader}`,
         "Secure-Join: vc-request-pubkey",
         `Secure-Join-Auth: ${auth}`,
+        "Auto-Submitted: auto-generated",
         "Chat-Version: 1.0"
       ]
     });
     const armored = await encryptMimeWithPassword(inner.entity, secureJoinSecret(auth), void 0);
     const pgp = buildPgpMime(armored);
-    const messageId = `${Date.now()}.${(0, import_node_crypto13.randomUUID)()}@${cfg.address.split("@")[1] || "localhost"}`;
     const raw = buildMail({
       cfg,
       to,
-      subject: "Chat: Secure-Join",
+      subject: OUTER_SUBJECT_PLACEHOLDER,
+      toHeader: HIDDEN_RECIPIENTS,
       messageId,
+      date: outerDate,
       contentType: pgp.contentType,
       body: pgp.body,
-      from: `<${cfg.address}>`,
-      headers: [
-        "Secure-Join: vc-request-pubkey",
-        `Secure-Join-Auth: ${auth}`,
-        "X-OpenCode-SecureJoin: vc-request-pubkey"
-      ]
+      from: cfg.address,
+      headers: [],
+      chatVersion: false,
+      bridgeMarker: false,
+      includeThread: false
     });
     await sender.send(raw, to);
     log2(`Sent SecureJoin vc-request-pubkey to ${to}`);
   }
   async function sendSecureJoinRequestWithAuth(to, auth, peerKeyB64) {
+    const messageId = `${Date.now()}.${(0, import_node_crypto13.randomUUID)()}@${cfg.address.split("@")[1] || "localhost"}`;
+    const idHeader = headerMessageId(messageId);
+    const date = (/* @__PURE__ */ new Date()).toUTCString();
+    const outerDate = randomizedOuterDate();
+    const subjectHeader = encodeHeader(safeHeaderValue("Secure-Join", 1e3));
+    const realTo = `<${to}>`;
     const inner = buildInnerMime({
       text: "Secure-Join",
+      protectedHeaders: true,
       headers: [
-        `From: "${String(cfg.displayName || "").replace(/"/g, "")}" <${cfg.address}>`,
-        `To: <${to}>`,
-        "Subject: Secure-Join",
+        `From: ${formatMailbox(cfg.displayName, cfg.address)}`,
+        `To: ${realTo}`,
+        `Subject: ${subjectHeader}`,
+        `Date: ${date}`,
+        `Message-ID: ${idHeader}`,
+        ...outerHeaderProtection({
+          from: cfg.address,
+          to: HIDDEN_RECIPIENTS,
+          subjectHeader: OUTER_SUBJECT_PLACEHOLDER,
+          date: outerDate,
+          messageIdHeader: idHeader
+        }),
+        "Auto-Submitted: auto-generated",
         "Secure-Join: vc-request-with-auth",
         `Secure-Join-Auth: ${auth}`,
         `Secure-Join-Fingerprint: ${selfFingerprint}`,
@@ -139026,21 +139439,20 @@ ${chunk}`,
     });
     const armored = await encryptMime(inner.entity, identity2, [peerKeyB64]);
     const pgp = buildPgpMime(armored);
-    const messageId = `${Date.now()}.${(0, import_node_crypto13.randomUUID)()}@${cfg.address.split("@")[1] || "localhost"}`;
     const raw = buildMail({
       cfg,
       to,
-      subject: "Chat: Secure-Join",
+      subject: OUTER_SUBJECT_PLACEHOLDER,
+      toHeader: HIDDEN_RECIPIENTS,
       messageId,
-      publicB64: identity2.publicB64,
+      date: outerDate,
+      from: cfg.address,
       contentType: pgp.contentType,
       body: pgp.body,
-      headers: [
-        "Secure-Join: vc-request-with-auth",
-        `Secure-Join-Auth: ${auth}`,
-        `Secure-Join-Fingerprint: ${selfFingerprint}`,
-        "X-OpenCode-SecureJoin: vc-request-with-auth"
-      ]
+      headers: [],
+      chatVersion: false,
+      bridgeMarker: false,
+      includeThread: false
     });
     await sender.send(raw, to);
     log2(`Sent SecureJoin vc-request-with-auth to ${to}`);
@@ -139065,7 +139477,7 @@ ${chunk}`,
     const inner = parseRawHeaders(opened.data);
     const step = secureJoinFrom(outer, inner, false);
     if (step?.step !== "vc-pubkey" || step.auth !== invite.auth) return false;
-    const autocrypt = parseAutocryptHeader(inner.get("autocrypt"), cfg.pinned.contact);
+    const autocrypt = parseAutocryptHeaders(headerValues(opened.data, "autocrypt"), cfg.pinned.contact);
     const bootstrap = cfg.pinned.keyB64 || state.data.peers[cfg.pinned.contact]?.keydata || "";
     const peerKey = autocrypt?.keydata || bootstrap;
     if (!peerKey) return false;
@@ -139572,6 +139984,8 @@ Further replies in this subject stay in this session.`;
     const messageId = `${Date.now()}.${(0, import_node_crypto13.randomUUID)()}@${domain}`;
     const subject = withSessionSubject(`Debug self-test (${mode}) ${id2.slice(0, 8)}`, targetSession);
     const date = new Date(now3).toUTCString();
+    const outerDate = randomizedOuterDate(now3);
+    const idHeader = headerMessageId(messageId);
     const subjectHeader = encodeHeader(safeHeaderValue(subject, 1e3));
     const inner = buildInnerMime({
       text: `OpenCode Autocrypt Bridge debug self-test (${mode})
@@ -139583,7 +139997,15 @@ ${text}`,
         `To: <${cfg.address}>`,
         `Subject: ${subjectHeader}`,
         `Date: ${date}`,
-        `Message-ID: ${headerMessageId(messageId)}`,
+        `Message-ID: ${idHeader}`,
+        ...outerHeaderProtection({
+          from: cfg.address,
+          to: HIDDEN_RECIPIENTS,
+          subjectHeader: OUTER_SUBJECT_PLACEHOLDER,
+          date: outerDate,
+          messageIdHeader: idHeader
+        }),
+        `Autocrypt: ${autocryptHeader(cfg.address, identity2.publicB64, cfg.key.preferEncryptMutual)}`,
         "Chat-Version: 1.0",
         `X-OpenCode-Debug-Probe: ${id2}`,
         `X-OpenCode-Debug-Mode: ${mode}`
@@ -139597,16 +140019,17 @@ ${text}`,
       raw = buildMail({
         cfg,
         to: cfg.address,
-        subject,
+        subject: OUTER_SUBJECT_PLACEHOLDER,
+        toHeader: HIDDEN_RECIPIENTS,
         messageId,
-        date,
-        publicB64: identity2.publicB64,
+        date: outerDate,
+        from: cfg.address,
         contentType: pgp.contentType,
         body: pgp.body,
-        headers: [
-          `X-OpenCode-Debug-Probe: ${id2}`,
-          `X-OpenCode-Debug-Mode: ${mode}`
-        ]
+        headers: [],
+        chatVersion: false,
+        bridgeMarker: false,
+        includeThread: false
       });
     } catch (error3) {
       probe.state = "failed";
@@ -139666,24 +140089,31 @@ ${text}`,
     await enqueue(sessionID, async () => {
       const current = sessionStatus.get(sessionID);
       const wasBusy = inFlight.has(sessionID) || current === "busy" || current === "retry";
-      inFlight.add(sessionID);
+      inFlight.set(sessionID, Number(inFlight.get(sessionID) || 0) + 1);
       const finalSubject = withSessionSubject(`Re: Message from ${cfg.displayName}`, sessionID);
       const active = {
         from: cfg.address,
         sessionID,
         inReplyTo: message.messageId,
         subject: finalSubject,
+        promptId,
         userMessageID: promptId,
         sendProgress: cfg.remote.progress !== false,
         startedAt: Date.now(),
         lastSentAt: Date.now(),
+        acceptDeltas: true,
+        awaitingDelivery: false,
         text: "",
         sentLength: 0,
+        sentWorking: false,
+        activity: "",
+        lastActivityLabel: "",
+        timer: null,
         allowSelf: true,
         peerKey: identity2.publicB64,
         debugSelfTest: probe.id
       };
-      progress.set(sessionID, active);
+      registerProgress(active);
       try {
         debug("selftest", "session-prompt", `id=${probe.id.slice(0, 8)} session=${sessionID} chars=${text.length} preview="${responsePreview(text, 120)}" busy=${wasBusy}`);
         assertNotStopping();
@@ -139705,9 +140135,18 @@ ${text}`,
         debug("selftest", "session-wait-done", `id=${probe.id.slice(0, 8)} session=${sessionID}`);
         const messages = await ctx.session.context({ sessionID });
         const index3 = messages.findIndex((entry) => entry.id === active.userMessageID);
-        const assistantMessages = (index3 < 0 ? [] : messages.slice(index3 + 1)).filter((entry) => entry.type === "assistant" && !entry.error);
+        let end = messages.length;
+        if (index3 >= 0) {
+          for (let i = index3 + 1; i < messages.length; i += 1) {
+            if (messages[i]?.type === "user") {
+              end = i;
+              break;
+            }
+          }
+        }
+        const assistantMessages = (index3 < 0 ? [] : messages.slice(index3 + 1, end)).filter((entry) => entry.type === "assistant" && !entry.error);
         const replies = assistantMessages.flatMap((entry) => entry.content.filter((part) => part.type === "text").map((part) => part.text)).join("\n\n").trim();
-        const sentProgress = Boolean(active.sentLength);
+        const sentProgress = Boolean(active.sentWorking || active.sentLength);
         const mailedText = active.text.slice(0, active.sentLength);
         const finalSource = replies || active.text;
         const remaining = unreportedRemainder(finalSource, mailedText);
@@ -139739,11 +140178,16 @@ ${terminalText}`,
         probe.updatedAt = Date.now();
         debug("selftest", "session-failed", `id=${probe.id.slice(0, 8)} ${probe.lastError}`);
       } finally {
-        progress.delete(sessionID);
-        inFlight.delete(sessionID);
-        pruneMap(sessionStatus);
-        sessionStatus.set(sessionID, "idle");
-        await flushPendingWatch(sessionID, []);
+        unregisterProgress(active);
+        const remainingCount = Math.max(0, Number(inFlight.get(sessionID) || 0) - 1);
+        if (remainingCount > 0) {
+          inFlight.set(sessionID, remainingCount);
+        } else {
+          inFlight.delete(sessionID);
+          pruneMap(sessionStatus);
+          sessionStatus.set(sessionID, "idle");
+          await flushPendingWatch(sessionID, []);
+        }
       }
     });
   }
@@ -139755,13 +140199,31 @@ ${terminalText}`,
     } catch {
       return false;
     }
+    const outerFrom = emailFromHeader(headers.get("from"));
+    if (outerFrom !== cfg.address) return false;
+    const hasMarker = (candidate) => Boolean(
+      candidate.get(DEBUG_PROBE_HEADER) || candidate.get(DEBUG_ECHO_HEADER) || candidate.get(DEBUG_RESULT_HEADER) || candidate.get(DEBUG_PROGRESS_HEADER)
+    );
+    if (!hasMarker(headers)) {
+      if (!isEncrypted(headers)) return false;
+      try {
+        const armored = extractArmored(raw);
+        if (!armored) return false;
+        const opened = await decryptMessage(armored, identity2, identity2.publicB64);
+        if (!opened.signatureVerified) return false;
+        const innerHeaders = parseRawHeaders(opened.data);
+        if (!hasMarker(innerHeaders)) return false;
+        headers = innerHeaders;
+      } catch {
+        return false;
+      }
+    }
     const probeHeader = String(headers.get(DEBUG_PROBE_HEADER) || "").trim();
     const echoHeader = String(headers.get(DEBUG_ECHO_HEADER) || "").trim();
     const resultHeader = String(headers.get(DEBUG_RESULT_HEADER) || "").trim();
     const progressHeader = String(headers.get(DEBUG_PROGRESS_HEADER) || "").trim();
     const probeId = probeHeader || echoHeader || resultHeader || progressHeader;
     if (!probeId || probeId !== activeSelfTest.id) return false;
-    const outerFrom = emailFromHeader(headers.get("from"));
     if (outerFrom !== cfg.address) {
       debug("selftest", "reject-sender", `probe=${probeId.slice(0, 8)} from=${outerFrom || "unknown"}`);
       return false;
@@ -139834,7 +140296,8 @@ ${terminalText}`,
     debug("selftest", "complete", `id=${probeId.slice(0, 8)} mode=${activeSelfTest.mode} kind=${kind} roundTripMs=${activeSelfTest.roundTripMs} outputs=${activeSelfTest.outputs} replyChars=${String(message.text || "").length} preview="${responsePreview(message.text, 120)}"`);
     return true;
   }
-  async function processIncoming(raw) {
+  async function processIncoming(raw, options3 = {}) {
+    const awaitPrompt = Boolean(options3.awaitPrompt);
     if (leaseAttempted && !leaseHeld) return false;
     if (retired || controller.signal.aborted) return true;
     lastInboundSummary = rawInboundSummary(raw);
@@ -139908,7 +140371,7 @@ ${terminalText}`,
         log2(`Ignoring ${from}: waiting for SecureJoin verification`);
         return done3();
       }
-      if (message.mdn) {
+      if (message.mdn && !message.keyupdate) {
         await handleReadReceipt(from, message.mdn);
         return done3();
       }
@@ -139933,12 +140396,18 @@ ${terminalText}`,
         command ? `command=${command.command} argument="${responsePreview(command.argument, 80)}" restChars=${String(command.rest || "").length}` : `chars=${String(message.text || "").length} preview="${responsePreview(message.text, 120)}"`
       );
       const { establishedNow } = await learnPeer(from, message.autocrypt);
+      if (message.gossip?.length) await learnGossip(from, message.gossip, message.autocrypt);
       if (message.wantsReceipt) {
         try {
           await sendReadReceipt(message.receiptTarget || from, message.messageId);
         } catch (error3) {
           log2(`Could not send read receipt: ${error3.message}`);
         }
+      }
+      if (message.keyupdate) {
+        debug("inbound", "keyupdate", `from=${from} messageId=${message.messageId}`);
+        log2(`Processed keyupdate from ${from}`);
+        return done3();
       }
       if (command && DECISION_COMMANDS.has(command.command)) {
         await answerDecision(from, message, command);
@@ -140001,11 +140470,18 @@ ${command.rest}`;
         await sendCommandReply(from, message, "", resolution.note || "Email bridge is disabled; use !use <session> to re-enable it", "session-disabled");
         return done3();
       }
+      const forcedDelivery = command?.command === "queue" ? "queue" : command?.command === "steer" ? "steer" : "";
+      if (forcedDelivery && !command.rest) {
+        await sendCommandReply(from, message, sessionID, `Usage: !${command.command} <instruction>`, "error");
+        return done3();
+      }
       const attachments = message.attachments.length ? await saveInboundAttachments(cfg, message.attachments, message.messageId, log2) : [];
-      await enqueue(sessionID, async () => {
+      const runPrompt = async () => {
+        let promptAccepted2 = false;
         const current = sessionStatus.get(sessionID);
         const wasBusy = inFlight.has(sessionID) || current === "busy" || current === "retry";
-        inFlight.add(sessionID);
+        const delivery = forcedDelivery || (wasBusy ? "queue" : "steer");
+        inFlight.set(sessionID, Number(inFlight.get(sessionID) || 0) + 1);
         const files = attachments.map((attachment) => ({
           uri: attachment.uri,
           name: attachment.filename,
@@ -140019,20 +140495,30 @@ ${command.rest}`;
           inReplyTo: message.messageId,
           // Progressive and final mails share one subject and thread.
           subject: finalSubject,
+          promptId,
           userMessageID: promptId,
           sendProgress: cfg.remote.progress !== false,
           startedAt: Date.now(),
           lastSentAt: Date.now(),
+          // A busy steer joins an already-running stream; wait until OpenCode
+          // actually delivers it before routing new deltas here. A queue item
+          // always waits for delivery. An idle prompt accepts deltas at once.
+          acceptDeltas: delivery !== "queue" && !(wasBusy && delivery === "steer"),
+          awaitingDelivery: delivery === "queue" || wasBusy && delivery === "steer",
           text: "",
-          sentLength: 0
+          sentLength: 0,
+          sentWorking: false,
+          activity: "",
+          lastActivityLabel: "",
+          timer: null
         };
-        progress.set(sessionID, active);
+        registerProgress(active);
         try {
           const text = command?.rest || message.text || "(message contained no plain text)";
           debug(
             "session",
             "prompt",
-            `session=${sessionID} promptId=${promptId} chars=${String(text || "").length} attachments=${files.length} busy=${wasBusy} delivery=${wasBusy ? "queue" : "steer"} preview="${responsePreview(text, 120)}"`
+            `session=${sessionID} promptId=${promptId} chars=${String(text || "").length} attachments=${files.length} busy=${wasBusy} delivery=${delivery} command=${command?.command || ""} preview="${responsePreview(text, 120)}"`
           );
           assertNotStopping();
           const promptResult = await ctx.session.prompt({
@@ -140040,7 +140526,7 @@ ${command.rest}`;
             id: promptId,
             text,
             ...files.length ? { files } : {},
-            delivery: wasBusy ? "queue" : "steer",
+            delivery,
             metadata: {
               source: "autocrypt-email",
               from,
@@ -140051,25 +140537,53 @@ ${command.rest}`;
               attachments: attachments.map((a) => a.filename)
             }
           });
-          promptAccepted = true;
+          promptAccepted2 = true;
           active.userMessageID = promptResult?.id || promptId;
-          const queued = wasBusy || promptResult?.delivery === "queue";
+          const acceptedDelivery = promptResult?.delivery || delivery;
+          const queued = acceptedDelivery === "queue";
+          const waitsForDelivery = queued || wasBusy && acceptedDelivery === "steer";
+          if (waitsForDelivery) {
+            const delivered = deliveredInboxes.has(active.promptId) || deliveredInboxes.has(active.userMessageID);
+            active.acceptDeltas = delivered;
+            active.awaitingDelivery = !delivered;
+            if (!delivered) active.text = "";
+          } else {
+            active.acceptDeltas = true;
+            active.awaitingDelivery = false;
+          }
           debug(
             "session",
             "prompt-accepted",
-            `session=${sessionID} userMessageID=${active.userMessageID} delivery=${promptResult?.delivery || ""} queued=${queued}`
+            `session=${sessionID} userMessageID=${active.userMessageID} requested=${delivery} delivery=${promptResult?.delivery || ""} queued=${queued}`
           );
           if (queued) {
-            await sendCommandReply(from, message, sessionID, `Session ${sessionID} is busy; your prompt was queued. You will receive one answer when it completes.`);
+            const acknowledgement = command?.command === "queue" ? `Instruction queued for session ${sessionID}. You will receive one answer when it completes.` : `Session ${sessionID} is busy; your prompt was queued. You will receive one answer when it completes.`;
+            await sendCommandReply(from, message, sessionID, acknowledgement);
+          } else if (command?.command === "steer" && wasBusy) {
+            await sendCommandReply(
+              from,
+              message,
+              sessionID,
+              `Instruction steered into session ${sessionID}. It will be applied before the agent's next model call; you will receive one answer when the run finishes.`
+            );
           }
           try {
             await ctx.session.wait({ sessionID });
             debug("session", "wait-done", `session=${sessionID} userMessageID=${active.userMessageID}`);
             const messages = await ctx.session.context({ sessionID });
             const index3 = messages.findIndex((entry) => entry.id === active.userMessageID);
-            const assistantMessages = (index3 < 0 ? [] : messages.slice(index3 + 1)).filter((entry) => entry.type === "assistant" && !entry.error);
+            let end = messages.length;
+            if (index3 >= 0) {
+              for (let i = index3 + 1; i < messages.length; i += 1) {
+                if (messages[i]?.type === "user") {
+                  end = i;
+                  break;
+                }
+              }
+            }
+            const assistantMessages = (index3 < 0 ? [] : messages.slice(index3 + 1, end)).filter((entry) => entry.type === "assistant" && !entry.error);
             const replies = assistantMessages.flatMap((entry) => entry.content.filter((part) => part.type === "text").map((part) => part.text)).join("\n\n").trim();
-            const sentProgress = Boolean(active.sentLength);
+            const sentProgress = Boolean(active.sentWorking || active.sentLength);
             const mailedText = active.text.slice(0, active.sentLength);
             const finalSource = replies || active.text;
             const remaining = unreportedRemainder(finalSource, mailedText);
@@ -140093,15 +140607,35 @@ ${command.rest}`;
               log2(`No assistant text to send to ${from}`);
             }
           } finally {
-            progress.delete(sessionID);
+            unregisterProgress(active);
           }
+        } catch (error3) {
+          debug("inbound", "failed", `messageId=${message?.messageId || ""} promptAccepted=${promptAccepted2} error=${error3?.message || error3}`);
+          if (message?.messageId && !promptAccepted2) await unmarkSeen(message.messageId);
+          log2(`Inbound mail failed: ${error3.message}`);
+          if (!message || promptAccepted2) return true;
+          await recordInboundFailure(message, error3);
+          return false;
         } finally {
-          inFlight.delete(sessionID);
-          pruneMap(sessionStatus);
-          sessionStatus.set(sessionID, "idle");
-          await flushPendingWatch(sessionID, [from]);
+          unregisterProgress(active);
+          const remainingCount = Math.max(0, Number(inFlight.get(sessionID) || 0) - 1);
+          if (remainingCount > 0) {
+            inFlight.set(sessionID, remainingCount);
+          } else {
+            inFlight.delete(sessionID);
+            pruneMap(sessionStatus);
+            sessionStatus.set(sessionID, "idle");
+            await flushPendingWatch(sessionID, [from]);
+          }
         }
-      });
+        return true;
+      };
+      const promptTask = runPrompt();
+      if (awaitPrompt) {
+        const ok = await promptTask;
+        return ok ? await done3() : false;
+      }
+      track2(promptTask);
       return done3();
     } catch (error3) {
       debug("inbound", "failed", `messageId=${message?.messageId || ""} promptAccepted=${promptAccepted} error=${error3?.message || error3}`);
@@ -140203,6 +140737,11 @@ ${command.rest}`;
     for (const timer of questionReplyTimers.values()) clearTimeout(timer);
     questionReplyTimers.clear();
     pendingWatch.clear();
+    for (const list2 of progress.values()) {
+      for (const active of list2) {
+        if (active?.timer) clearInterval(active.timer);
+      }
+    }
     progress.clear();
     void Promise.resolve(finalStatus).then(onStatus).catch((error3) => log2(`Status event failed: ${error3.message}`));
     let deadline;
@@ -140323,7 +140862,7 @@ ${command.rest}`;
       await haltBridge();
     },
     // Exposed for tests and for local loopback checks against a real mail server.
-    process: handle,
+    process: (raw) => processIncoming(raw, { awaitPrompt: true }),
     processEvent: handleEvent,
     flushOutbox,
     confirmQuestionReply,
@@ -141076,7 +141615,7 @@ var BridgeRpc = rpc_exports.define({
 });
 
 // src/index.js
-var PLUGIN_VERSION = "0.5.43";
+var PLUGIN_VERSION = "0.5.44";
 var STORAGE_KEY = "autocrypt.settings";
 var RUNTIME_KEY = Symbol.for("opencode-autocrypt-bridge.runtime");
 function explicitSecret(input, key5) {

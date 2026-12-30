@@ -35,6 +35,18 @@ export const COMMAND_SPECS = [
     gate: 'always',
   },
   {
+    names: ['queue'],
+    usage: '!queue <instruction>',
+    description: 'queue an instruction behind the current run',
+    gate: 'always',
+  },
+  {
+    names: ['steer'],
+    usage: '!steer <instruction>',
+    description: 'steer an instruction into the active run before its next model call',
+    gate: 'always',
+  },
+  {
     names: ['status'],
     usage: '!status',
     description: 'show binding, encryption and remote-control state',
@@ -388,28 +400,38 @@ export function parseQuestionAnswers(fields = [], text = '') {
 /** Render a compact, phone-readable tail of session messages. */
 export function formatPeek(messages = [], limit = 5) {
   const count = Math.max(1, Math.min(Number(limit) || 5, 20))
-  const selected = (Array.isArray(messages) ? messages : []).slice(-count)
-  if (!selected.length) return 'No session messages are available yet.'
-  const lines = [`Last ${selected.length} message(s):`, '']
-  for (const entry of selected) {
-    const role = entry?.type === 'assistant' ? 'assistant' : entry?.type === 'user' ? 'you' : (entry?.type || 'event')
-    const parts = Array.isArray(entry?.content) ? entry.content : []
+  const renderable = []
+  for (const entry of Array.isArray(messages) ? messages : []) {
+    if (!entry || typeof entry !== 'object') continue
+    const parts = Array.isArray(entry.content) ? entry.content : []
     const text = parts
       .filter((part) => part?.type === 'text')
       .map((part) => String(part.text || '').trim())
       .filter(Boolean)
       .join(' ')
       .slice(0, 1200)
+    // Never render private reasoning content. Tool activity is useful in peek
+    // output, but only the tool name and a bounded input preview.
     const tools = parts
       .filter((part) => part?.type === 'tool')
       .map((part) => {
         const state = part.state || {}
-        const name = state.tool || part.tool || part.name || 'tool'
-        const input = JSON.stringify(state.input || part.input || {}).slice(0, 200)
-        return `${name}(${input})`
+        const name = String(state.tool || part.name || part.tool || 'tool').replace(/[\s\x00-\x1f\x7f]+/g, ' ').slice(0, 80)
+        let input = ''
+        try {
+          input = JSON.stringify(state.input ?? part.input ?? {}).replace(/[\s\x00-\x1f\x7f]+/g, ' ').slice(0, 200)
+        } catch {
+          input = '{}'
+        }
+        return input && input !== '{}' ? `${name}(${input})` : `${name}()`
       })
-    const body = [text, ...tools].filter(Boolean).join(' · ') || '(no text)'
-    lines.push(`[${role}] ${body}`)
+    const body = [text, ...tools].filter(Boolean).join(' · ')
+    if (!body) continue
+    const role = entry.type === 'assistant' ? 'assistant' : entry.type === 'user' ? 'you' : String(entry.type || 'event')
+    renderable.push(`[${role}] ${body}`)
   }
+  const selected = renderable.slice(-count)
+  if (!selected.length) return 'No session messages are available yet.'
+  const lines = [`Last ${selected.length} message(s):`, '', ...selected]
   return lines.join('\n')
 }

@@ -29,6 +29,14 @@ export function parseSessionCommand(text) {
   if (!match) return null
   const command = COMMAND_ALIASES[match[1].toLowerCase()] || match[1].toLowerCase()
   const argument = String(match[2] || '').trim()
+  // Delivery commands carry a free-form instruction, possibly spanning lines.
+  if (command === 'queue' || command === 'steer') {
+    const instruction = [argument, lines.slice(first + 1).join('\n').trim()]
+      .filter(Boolean)
+      .join('\n')
+      .trim()
+    return { command, argument: instruction, rest: instruction }
+  }
   if (SIMPLE_COMMANDS.has(command)) return { command, argument: '', rest: '' }
   if (command === 'use') {
     const [id, ...rest] = argument.split(/\s+/)
@@ -164,6 +172,8 @@ export function formatSessionDirectory(catalog, boundSessionID = '', emailDisabl
   lines.push('  !sessions                 list projects and numbered sessions')
   lines.push('  !use <#n|session-id>      continue this email thread in that session')
   lines.push('  !session <#n|session-id>  alias for !use')
+  lines.push('  !queue <instruction>      queue an instruction behind the current run')
+  lines.push('  !steer <instruction>      steer an instruction into the active run')
   lines.push('  !new <title> in <project> create a session in a listed project')
   lines.push('  !default                  return this thread to the email-bound session')
   lines.push('  !status                   show the current bridge binding')

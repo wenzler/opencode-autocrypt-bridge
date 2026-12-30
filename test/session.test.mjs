@@ -54,6 +54,26 @@ test('session commands are parsed without consuming ordinary prompts', () => {
     argument: 'Fix parser in /work/alpha',
     rest: '',
   })
+  assert.deepEqual(parseSessionCommand('!queue inspect the build'), {
+    command: 'queue',
+    argument: 'inspect the build',
+    rest: 'inspect the build',
+  })
+  assert.deepEqual(parseSessionCommand('!steer focus on tests\nand report back'), {
+    command: 'steer',
+    argument: 'focus on tests\nand report back',
+    rest: 'focus on tests\nand report back',
+  })
+  assert.deepEqual(parseSessionCommand('!queue\nfirst line\nsecond line'), {
+    command: 'queue',
+    argument: 'first line\nsecond line',
+    rest: 'first line\nsecond line',
+  })
+  assert.deepEqual(parseSessionCommand('!steer'), {
+    command: 'steer',
+    argument: '',
+    rest: '',
+  })
   assert.equal(parseSessionCommand('please check the build'), null)
 })
 
@@ -117,6 +137,8 @@ test('session directory is readable from an encrypted mail client', () => {
   assert.match(text, /OpenCode sessions \(3\)/)
   assert.match(text, /#3\s+ses_main\s+Main project\s+\[email-bound\]/)
   assert.match(text, /!use <#n\|session-id>/)
+  assert.match(text, /!queue <instruction>/)
+  assert.match(text, /!steer <instruction>/)
   assert.match(text, /!new <title> in <project>/)
   assert.match(text, /!watch \[session-id\|#n\]/)
   assert.match(text, /!unwatch/)

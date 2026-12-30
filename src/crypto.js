@@ -95,6 +95,24 @@ export async function validatePeerKeyUpdate(keydata, expectedFingerprint) {
   return fingerprint
 }
 
+/**
+ * True when keydata carries a currently valid encryption (sub)key for this
+ * recipient. OpenPGP.js selects the most recently created valid encryption
+ * subkey, which covers Delta Chat's statically refreshed/rotating subkeys;
+ * Autocrypt2's time-derived v6/ML-KEM ratchet is not supported by OpenPGP.js.
+ */
+export async function hasUsableEncryptionKey(keydata) {
+  if (!keydata) return false
+  try {
+    const key = await readPeerKey(keydata)
+    if (key.isPrivate()) return false
+    await key.getEncryptionKey()
+    return true
+  } catch {
+    return false
+  }
+}
+
 export async function encryptMime(bytes, identity, peerKeys) {
   const keys = [await readPeerKey(identity.publicB64)]
   for (const keydata of peerKeys) {

@@ -196,14 +196,33 @@ test('SecureJoin joins the contact invite, verifies the pin and then rejects pla
   assert.equal(h.sent.length, 1)
   assert.equal(h.sent[0].to, 'contact@example.net')
   const requestHeaders = parseRawHeaders(Buffer.from(h.sent[0].raw))
-  assert.equal(requestHeaders.get('secure-join'), 'vc-request-pubkey')
-  assert.equal(requestHeaders.get('secure-join-auth'), AUTH)
+  // §5.3/§18.4: outer carries only minimal routing headers; SecureJoin data is
+  // inside the symmetric encrypted inner part.
+  assert.equal(requestHeaders.get('subject'), '[...]')
+  assert.equal(requestHeaders.get('to'), '"hidden-recipients": ;')
+  assert.equal(requestHeaders.get('from'), 'bot@example.org')
+  assert.equal(requestHeaders.get('secure-join'), undefined)
+  assert.equal(requestHeaders.get('secure-join-auth'), undefined)
   assert.equal(requestHeaders.get('autocrypt'), undefined)
+  assert.equal(requestHeaders.get('chat-version'), undefined)
+  assert.equal(requestHeaders.get('in-reply-to'), undefined)
   const request = await decryptMessageWithPasswordDetailed(extractArmored(Buffer.from(h.sent[0].raw)), secret)
   assert.equal(request.signatureVerified, false)
   const requestInner = parseRawHeaders(request.data)
+  const requestRaw = request.data.toString('utf8')
   assert.equal(requestInner.get('secure-join'), 'vc-request-pubkey')
   assert.equal(requestInner.get('secure-join-auth'), AUTH)
+  assert.equal(requestInner.get('from'), undefined)
+  assert.equal(requestInner.get('autocrypt'), undefined)
+  assert.equal(requestInner.get('message-id'), requestHeaders.get('message-id'))
+  assert.equal(requestInner.get('to'), '"hidden-recipients": ;')
+  assert.match(requestInner.get('subject'), /^Secure-Join$/)
+  assert.equal(requestInner.get('chat-version'), '1.0')
+  assert.equal(requestInner.get('auto-submitted'), 'auto-generated')
+  assert.match(requestInner.get('content-type'), /protected-headers="v1"/)
+  assert.match(requestInner.get('content-type'), /hp="cipher"/)
+  assert.doesNotMatch(requestRaw, /^HP-Outer:/mi, '§18.4 symmetric request omits HP-Outer copies')
+  assert.match(requestRaw, /Secure-Join\r?\n/, 'body is Secure-Join')
 
   await h.bridge.process(await buildSymmetricHandshake(h.cfg, contact, AUTH, secret, [
     'Secure-Join: vc-pubkey',
@@ -212,8 +231,9 @@ test('SecureJoin joins the contact invite, verifies the pin and then rejects pla
   ]))
   assert.equal(h.sent.length, 2)
   const authHeaders = parseRawHeaders(Buffer.from(h.sent[1].raw))
-  assert.equal(authHeaders.get('secure-join'), 'vc-request-with-auth')
-  assert.equal(authHeaders.get('secure-join-auth'), AUTH)
+  assert.equal(authHeaders.get('subject'), '[...]')
+  assert.equal(authHeaders.get('secure-join'), undefined)
+  assert.equal(authHeaders.get('autocrypt'), undefined)
   const authEntity = await decryptMessage(
     extractArmored(Buffer.from(h.sent[1].raw)),
     { privateKey: contact.privateKey },
@@ -223,6 +243,8 @@ test('SecureJoin joins the contact invite, verifies the pin and then rejects pla
   const authInner = parseRawHeaders(authEntity.data)
   assert.equal(authInner.get('secure-join'), 'vc-request-with-auth')
   assert.equal(authInner.get('secure-join-auth'), AUTH)
+  assert.equal(authInner.get('auto-submitted'), 'auto-generated')
+  assert.match(authInner.get('subject'), /^Secure-Join$/)
   assert.equal(authInner.get('secure-join-fingerprint'), h.bot.fingerprint)
   assert.match(authInner.get('autocrypt'), /keydata=/)
   const flatten = (value) => String(value).replace(/\s+/g, '')
@@ -278,7 +300,12 @@ test('all SecureJoin fields can be entered manually without an invite URL', asyn
   assert.equal(status.secureJoin.status, 'request-sent')
   assert.equal(status.secureJoin.hasAuth, true)
   assert.equal(h.sent.length, 1)
-  assert.equal(parseRawHeaders(Buffer.from(h.sent[0].raw)).get('secure-join-auth'), AUTH)
+  const sentOuter = parseRawHeaders(Buffer.from(h.sent[0].raw))
+  assert.equal(sentOuter.get('secure-join-auth'), undefined)
+  const opened = await decryptMessageWithPasswordDetailed(extractArmored(Buffer.from(h.sent[0].raw)), secretFor(contact.fingerprint))
+  const sentInner = parseRawHeaders(opened.data)
+  assert.equal(sentInner.get('secure-join-auth'), AUTH)
+  assert.equal(sentInner.get('secure-join'), 'vc-request-pubkey')
 })
 
 test('SecureJoin ignores messages before verification and rejects the wrong key or auth', async () => {
@@ -367,7 +394,14 @@ test('binding a session announces a new thread with the switched subject', async
   const h = await makeBridge(contact, { pinnedContactKey: contact.publicB64 })
   await h.bridge.bindSession('session-1')
   assert.equal(h.sent.length, 1)
-  const headers = parseRawHeaders(Buffer.from(h.sent[0].raw))
+  const outer = parseRawHeaders(Buffer.from(h.sent[0].raw))
+  assert.equal(outer.get('subject'), '[...]')
+  const decrypted = await decryptMessage(
+    extractArmored(Buffer.from(h.sent[0].raw)),
+    { privateKey: contact.privateKey },
+    h.bot.publicB64,
+  )
+  const headers = parseRawHeaders(decrypted.data)
   assert.match(headers.get('subject'), /Switched to SecureJoin/)
   assert.match(headers.get('subject'), /\[session:session-1\]/)
   assert.equal(headers.get('in-reply-to'), undefined)

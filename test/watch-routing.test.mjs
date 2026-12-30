@@ -173,7 +173,7 @@ test('!watch remaps its confirmation thread to the watched session before replie
   const confirmation = h.sent[0]
   const confirmationOuter = parseRawHeaders(confirmation.raw)
   const confirmationInner = await decryptOuter(confirmation)
-  assert.match(confirmationOuter.get('subject'), /\[session:session-74\]$/)
+  assert.equal(confirmationOuter.get('subject'), '[...]')
   assert.match(confirmationInner.parsed.subject, /\[session:session-74\]$/)
   assert.match(String(confirmationInner.parsed.text), /Watching session session-74 \(#74\)/)
   assert.match(String(confirmationInner.parsed.text), /!use <session> or !default/)
@@ -197,7 +197,7 @@ test('!watch remaps its confirmation thread to the watched session before replie
 
   assert.equal(h.sent.length, 2)
   const answer = await decryptOuter(h.sent[1])
-  assert.match(parseRawHeaders(h.sent[1].raw).get('subject'), /\[session:session-74\]$/)
+  assert.equal(parseRawHeaders(h.sent[1].raw).get('subject'), '[...]')
   assert.match(answer.parsed.subject, /\[session:session-74\]$/)
   assert.match(String(answer.parsed.text), /Milestone status from session-74/)
 

@@ -13,6 +13,7 @@ import {
   parseDispositionNotification,
   parseRawHeaders,
 } from '../src/mime.js'
+import { allInnerHeaders, decryptText, innerHeaders } from './helpers.js'
 
 async function keyPair(email) {
   const pair = await openpgp.generateKey({
@@ -224,10 +225,14 @@ test('outbound mail requests an encrypted read receipt from the pinned contact',
 
   await bridge.process(contactMail(contact))
 
-  assert.equal(parseRawHeaders(h.sent[0].raw).get('disposition-notification-to'), 'bot@example.org')
-  assert.equal(parseRawHeaders(h.sent[0].raw).get('chat-disposition-notification-to'), 'bot@example.org')
-  assert.equal(parseRawHeaders(h.sent.at(-1).raw).get('disposition-notification-to'), 'bot@example.org')
-  assert.equal(parseRawHeaders(h.sent.at(-1).raw).get('chat-disposition-notification-to'), 'bot@example.org')
+  for (const entry of [h.sent[0], h.sent.at(-1)]) {
+    const outer = parseRawHeaders(entry.raw)
+    assert.equal(outer.get('disposition-notification-to'), undefined)
+    assert.equal(outer.get('chat-disposition-notification-to'), undefined)
+    const inner = await innerHeaders(entry, bot)
+    assert.equal(inner.get('disposition-notification-to'), 'bot@example.org')
+    assert.equal(inner.get('chat-disposition-notification-to'), 'bot@example.org')
+  }
 })
 
 test('an inbound receipt request produces an encrypted Delta Chat MDN', async () => {
@@ -244,19 +249,33 @@ test('an inbound receipt request produces an encrypted Delta Chat MDN', async ()
     headers: ['Chat-Disposition-Notification-To: bot@example.org'],
   }))
 
-  const headers = h.sent.map((entry) => parseRawHeaders(entry.raw))
+  const headers = await allInnerHeaders(h.sent, bot)
   const receiptIndex = headers.findIndex((entry) => entry.get('subject') === 'Receipt Notification')
   assert.notEqual(receiptIndex, -1)
   assert.equal(headers.filter((entry) => entry.get('subject') === 'Receipt Notification').length, 1)
   const receipt = headers[receiptIndex]
+  const receiptOuter = parseRawHeaders(h.sent[receiptIndex].raw)
+  assert.equal(receiptOuter.get('subject'), '[...]')
+  assert.equal(receiptOuter.get('to'), '"hidden-recipients": ;')
+  assert.equal(receiptOuter.get('from'), 'bot@example.org')
+  assert.equal(receiptOuter.get('auto-submitted'), undefined)
   assert.equal(receipt.get('auto-submitted'), 'auto-replied')
   assert.equal(receipt.get('in-reply-to'), undefined)
   assert.equal(receipt.get('chat-disposition-notification-to'), undefined)
   assert.equal(receipt.get('disposition-notification-to'), undefined, 'MDNs must not request another MDN')
+  assert.equal(receipt.get('from'), '"Bridge" <bot@example.org>')
+  assert.equal(receipt.get('to'), '<contact@example.net>')
+  assert.equal(receipt.get('chat-version'), '1.0')
+  assert.match(receipt.get('date'), /\d{4}/)
+  assert.equal(receipt.get('message-id'), receiptOuter.get('message-id'))
   assert.equal(h.sent[receiptIndex].options.envelopeFrom, '', 'MDN uses a null envelope sender')
   const receiptMime = await decryptedSent(h.sent, receiptIndex, bot)
-  assert.match(receiptMime.toString('utf8'), /Reporting-UA: opencode-autocrypt-bridge/)
-  assert.match(receiptMime.toString('utf8'), /Final-Recipient: rfc822; bot@example\.org/)
+  const receiptText = receiptMime.toString('utf8')
+  assert.match(receiptText, /This is a receipt notification\./)
+  assert.doesNotMatch(receiptText, /Reporting-UA:/)
+  assert.doesNotMatch(receiptText, /Final-Recipient:/)
+  assert.match(receiptText, /Original-Message-ID: <contact-receipt@example\.net>/)
+  assert.match(receiptText, /Disposition: manual-action\/MDN-sent-automatically; displayed/)
   const parsed = parseDispositionNotification(receiptMime)
   assert.deepEqual(parsed, {
     disposition: 'manual-action/MDN-sent-automatically; displayed',
@@ -282,7 +301,7 @@ test('an encrypted inner Delta Chat receipt request produces exactly one MDN', a
     innerHeaders: ['Chat-Disposition-Notification-To: contact@example.net'],
   }))
 
-  const headers = h.sent.map((entry) => parseRawHeaders(entry.raw))
+  const headers = await allInnerHeaders(h.sent, bot)
   const receipts = headers.filter((entry) => entry.get('subject') === 'Receipt Notification')
   assert.equal(receipts.length, 1, 'exactly one MDN is sent')
   const receiptIndex = headers.findIndex((entry) => entry.get('subject') === 'Receipt Notification')
@@ -309,7 +328,7 @@ test('an RFC 8098 Disposition-Notification-To request produces one MDN', async (
     headers: ['Disposition-Notification-To: contact@example.net'],
   }))
 
-  const headers = h.sent.map((entry) => parseRawHeaders(entry.raw))
+  const headers = await allInnerHeaders(h.sent, bot)
   const receipts = headers.filter((entry) => entry.get('subject') === 'Receipt Notification')
   assert.equal(receipts.length, 1)
   const receiptIndex = headers.findIndex((entry) => entry.get('subject') === 'Receipt Notification')
@@ -411,7 +430,7 @@ test('an encrypted Delta Chat MDN is recognized without generating another mail'
   assert.ok(state.sent[outboundID.replace(/^<|>$/g, '')].receiptAt)
 })
 
-test('a receipt request addressed to another mailbox is ignored', async () => {
+test('a Delta Chat receipt request header is honored regardless of its value', async () => {
   const bot = await keyPair('bot@example.org')
   const contact = await keyPair('contact@example.net')
   const h = harness(contact.fingerprint)
@@ -423,7 +442,26 @@ test('a receipt request addressed to another mailbox is ignored', async () => {
     headers: ['Chat-Disposition-Notification-To: other@example.org'],
   }))
 
-  assert.equal(h.sent.filter((entry) => parseRawHeaders(entry.raw).get('subject') === 'Receipt Notification').length, 0)
+  const sentInner = await allInnerHeaders(h.sent, bot)
+  const receipts = sentInner.filter((entry) => entry.get('subject') === 'Receipt Notification')
+  assert.equal(receipts.length, 1, '§16.1 accepts any value for the Delta Chat request header')
+  assert.equal(receipts[0].get('to'), '<contact@example.net>', 'MDN goes back to the pinned contact')
+})
+
+test('a standard receipt request addressed to another mailbox is ignored', async () => {
+  const bot = await keyPair('bot@example.org')
+  const contact = await keyPair('contact@example.net')
+  const h = harness(contact.fingerprint)
+  const bridge = await createBridge(h.ctx, h.cfg, {
+    identity: bot, sender: h.sender, log: () => {},
+  })
+
+  await bridge.process(contactMail(contact, {
+    headers: ['Disposition-Notification-To: other@example.org'],
+  }))
+
+  const sentInner = await allInnerHeaders(h.sent, bot)
+  assert.equal(sentInner.filter((entry) => entry.get('subject') === 'Receipt Notification').length, 0)
 })
 
 test('one question answer produces one terminal notice, not a success/error pair', async () => {
@@ -449,8 +487,9 @@ test('one question answer produces one terminal notice, not a success/error pair
     bridge.processEvent({ type: 'form.created', data: { form } }),
     bridge.processEvent({ type: 'form.created', data: { form } }),
   ])
-  const code = parseRawHeaders(h.sent.at(-1).raw).get('x-opencode-question')
-  assert.equal(h.sent.filter((entry) => parseRawHeaders(entry.raw).get('x-opencode-question') === code).length, 1)
+  const questionHeaders = await allInnerHeaders(h.sent, bot)
+  const code = questionHeaders.at(-1).get('x-opencode-question')
+  assert.equal(questionHeaders.filter((entry) => entry.get('x-opencode-question') === code).length, 1)
 
   const answer = (messageId) => contactMail(contact, {
     text: `!answer ${code} 1`,
@@ -465,12 +504,12 @@ test('one question answer produces one terminal notice, not a success/error pair
   await bridge.confirmQuestionReply({ formID: form.id, ok: true })
   await bridge.confirmQuestionReply({ formID: form.id, ok: false, error: '409 duplicate reply' })
 
-  const headers = h.sent.map((entry) => parseRawHeaders(entry.raw))
+  const headers = await allInnerHeaders(h.sent, bot)
   const completions = headers.filter((entry) => entry.get('x-opencode-command') === 'question-answered')
   const errors = headers.filter((entry) => entry.get('x-opencode-command') === 'error')
   assert.equal(completions.length, 1)
   assert.equal(errors.length, 0)
-  assert.doesNotMatch(h.sent.at(-1).raw, /could not complete/i)
+  assert.doesNotMatch(await decryptText(h.sent.at(-1), bot), /could not complete/i)
 })
 
 test('a failed desktop reply can be retried and still produces one notice per attempt', async () => {
@@ -493,7 +532,7 @@ test('a failed desktop reply can be retried and still produces one notice per at
     fields: [{ key: 'q0', type: 'string', options: [{ value: 'diff', label: 'Diff' }] }],
   }
   await bridge.processEvent({ type: 'form.created', data: { form } })
-  const code = parseRawHeaders(h.sent.at(-1).raw).get('x-opencode-question')
+  const code = (await innerHeaders(h.sent.at(-1), bot)).get('x-opencode-question')
   const answer = (messageId) => contactMail(contact, {
     text: `!answer ${code} 1`,
     messageId,
@@ -507,10 +546,10 @@ test('a failed desktop reply can be retried and still produces one notice per at
   await bridge.confirmQuestionReply({ formID: form.id, ok: false, error: 'late 409' })
 
   assert.equal(h.questionAnswers.length, 2)
-  const headers = h.sent.map((entry) => parseRawHeaders(entry.raw))
+  const headers = await allInnerHeaders(h.sent, bot)
   assert.equal(headers.filter((entry) => entry.get('x-opencode-command') === 'error').length, 1)
   assert.equal(headers.filter((entry) => entry.get('x-opencode-command') === 'question-answered').length, 1)
-  assert.equal(parseRawHeaders(h.sent.at(-1).raw).get('x-opencode-command'), 'question-answered')
+  assert.equal((await innerHeaders(h.sent.at(-1), bot)).get('x-opencode-command'), 'question-answered')
 })
 
 test('image attachments do not carry an invalid text charset', () => {

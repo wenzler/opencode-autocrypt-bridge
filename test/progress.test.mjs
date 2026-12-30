@@ -10,6 +10,7 @@ import { decryptMessage, keyFingerprint } from '../src/crypto.js'
 import { loadConfig } from '../src/config.js'
 import { armorToBase64, autocryptHeader } from '../src/headers.js'
 import { extractArmored, parseRawHeaders } from '../src/mime.js'
+import { allInnerHeaders } from './helpers.js'
 
 async function keyPair(email) {
   const pair = await openpgp.generateKey({
@@ -192,11 +193,16 @@ test('progressive mail is throttled, final mail sends only the remainder and att
   await pending
 
   assert.equal(h.sent.length, 2, 'one progress mail and one final mail')
-  const headers = h.sent.map((entry) => parseRawHeaders(entry.raw))
+  const headers = await allInnerHeaders(h.sent, bot)
   assert.equal(headers[0].get('x-opencode-notice'), 'progress')
   assert.equal(headers[1].get('x-opencode-notice'), undefined)
   assert.equal(headers[0].get('subject'), headers[1].get('subject'), 'progress and final mail share a subject')
   assert.equal(headers[0].get('in-reply-to'), headers[1].get('in-reply-to'), 'progress and final mail share a thread')
+  for (const entry of h.sent) {
+    const outer = parseRawHeaders(entry.raw)
+    assert.equal(outer.get('subject'), '[...]')
+    assert.equal(outer.get('x-opencode-notice'), undefined)
+  }
 
   const progressText = await decryptedText(h.sent, 0, bot)
   const finalText = await decryptedText(h.sent, 1, bot)
@@ -468,7 +474,7 @@ test('a queued prompt still receives exactly one terminal answer', async () => {
   h.release()
   await pending
 
-  const headers = h.sent.map((entry) => parseRawHeaders(entry.raw))
+  const headers = await allInnerHeaders(h.sent, bot)
   assert.equal(h.sent.length, 2, 'one acknowledgement and one terminal answer')
   assert.ok(headers.some((entry) => entry.get('x-opencode-command')), 'queued prompt is acknowledged')
   const terminalIndex = headers.findIndex((entry) => (
@@ -501,4 +507,71 @@ test('stopping mid-run retires the old bridge before it can mail a stale answer'
 
   assert.equal(h.sent.length, before, 'a retired bridge sends no late terminal mail')
   assert.equal((await bridge.getStatus()).running, false)
+})
+
+test('tool and reasoning activity mails progress without leaking reasoning text', async () => {
+  const bot = await keyPair('bot@example.org')
+  const contact = await keyPair('contact@example.net')
+  const root = await mkdtemp(path.join(os.tmpdir(), 'opencode-ac-activity-'))
+
+  const h = harness(contact.fingerprint, root)
+  const bridge = await createBridge(h.ctx, h.cfg, {
+    identity: bot, sender: h.sender, log: () => {},
+  })
+  const pending = bridge.process(contactMail(contact))
+  await waitFor(h.waitCalled)
+  h.setMessages([
+    { id: 'user-message', type: 'user', content: [{ type: 'text', text: 'build the mockup' }] },
+    { id: 'assistant-1', type: 'assistant', content: [{ type: 'text', text: 'Final answer' }] },
+  ])
+
+  await bridge.processEvent({
+    type: 'session.tool.called',
+    data: { sessionID: h.session.id, name: 'read_file' },
+  })
+  assert.equal(h.sent.length, 1)
+  assert.match(await decryptedText(h.sent, 0, bot), /Running tool read_file…/)
+  assert.equal((await allInnerHeaders(h.sent, bot))[0].get('x-opencode-notice'), 'progress')
+
+  await bridge.processEvent({
+    type: 'session.reasoning.delta',
+    data: { sessionID: h.session.id, delta: 'PRIVATE_REASONING_TEXT' },
+  })
+  assert.equal(h.sent.length, 2)
+  assert.match(await decryptedText(h.sent, 1, bot), /Thinking…/)
+  const progressTexts = await Promise.all(h.sent.map((_, index) => decryptedText(h.sent, index, bot)))
+  assert.ok(progressTexts.every((text) => !text.includes('PRIVATE_REASONING_TEXT')))
+
+  h.release()
+  await pending
+  const texts = await Promise.all(h.sent.map((_, index) => decryptedText(h.sent, index, bot)))
+  assert.match(texts.at(-1), /Final answer/)
+  assert.ok(!texts.at(-1).includes('PRIVATE_REASONING_TEXT'))
+})
+
+test('the progressive timer sends a working status during a long silent run', async () => {
+  const bot = await keyPair('bot@example.org')
+  const contact = await keyPair('contact@example.net')
+  const root = await mkdtemp(path.join(os.tmpdir(), 'opencode-ac-timer-'))
+
+  const h = harness(contact.fingerprint, root)
+  h.cfg.remote.progressIntervalMs = 1000
+  const bridge = await createBridge(h.ctx, h.cfg, {
+    identity: bot, sender: h.sender, log: () => {},
+  })
+  const pending = bridge.process(contactMail(contact))
+  await waitFor(h.waitCalled)
+  h.setMessages([
+    { id: 'user-message', type: 'user', content: [{ type: 'text', text: 'build' }] },
+    { id: 'assistant-1', type: 'assistant', content: [{ type: 'text', text: 'Timed final' }] },
+  ])
+
+  await new Promise((resolve) => setTimeout(resolve, 1250))
+  assert.ok(h.sent.length >= 1, 'timer sent a progress mail')
+  assert.match(await decryptedText(h.sent, 0, bot), /Still working…/)
+  assert.equal((await allInnerHeaders(h.sent, bot))[0].get('x-opencode-notice'), 'progress')
+
+  h.release()
+  await pending
+  assert.match(await decryptedText(h.sent, h.sent.length - 1, bot), /Timed final/)
 })

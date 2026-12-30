@@ -13,13 +13,13 @@ export function safeAddress(value) {
 }
 
 /** Build an Autocrypt header value. keydata must be the last attribute. */
-export function autocryptHeader(address, publicB64, preferEncryptMutual, lineWidth = 76) {
+export function autocryptHeader(address, publicB64, preferEncryptMutual, lineWidth = 78) {
   const prefix = `addr=${safeAddress(address)}; ${preferEncryptMutual ? 'prefer-encrypt=mutual; ' : ''}keydata=`
   return foldKeydata(prefix, publicB64, lineWidth)
 }
 
 /** Build an Autocrypt-Gossip header value (no prefer-encrypt attribute). */
-export function autocryptGossipHeader(address, publicB64, lineWidth = 76) {
+export function autocryptGossipHeader(address, publicB64, lineWidth = 78) {
   return foldKeydata(`addr=${safeAddress(address)}; keydata=`, publicB64, lineWidth)
 }
 
@@ -167,19 +167,57 @@ export function publicKeyToBase64(value) {
 }
 
 /** Parse an Autocrypt header and return { addr, keydata, preferEncrypt }. */
-export function parseAutocryptHeader(rawValue, from) {
+function parseAutocryptValue(rawValue) {
   const value = unfold(rawValue)
   const attributes = new Map()
   for (const part of value.split(';')) {
-    const index = part.indexOf('=')
-    if (index < 0) continue
-    const key = part.slice(0, index).trim().toLowerCase()
-    const val = part.slice(index + 1).trim().replace(/^"(.*)"$/, '$1')
+    const trimmed = part.trim()
+    if (!trimmed) continue
+    const index = trimmed.indexOf('=')
+    if (index < 0) return undefined
+    const key = trimmed.slice(0, index).trim().toLowerCase()
+    const val = trimmed.slice(index + 1).trim().replace(/^"(.*)"$/, '$1')
+    // Autocrypt allows extension attributes prefixed with `_`; any other
+    // unknown attribute makes the header invalid instead of silently ignored.
+    if (!key || (!['addr', 'prefer-encrypt', 'keydata'].includes(key) && !key.startsWith('_'))) {
+      return undefined
+    }
     attributes.set(key, val)
   }
   const addr = String(attributes.get('addr') || '').trim().toLowerCase()
-  if (!addr || addr !== String(from || '').trim().toLowerCase()) return undefined
   const keydata = normalizeBase64(attributes.get('keydata'))
-  if (!keydata) return undefined
-  return { addr, keydata, preferEncrypt: attributes.get('prefer-encrypt') === 'mutual' }
+  if (!addr || !keydata || !/^[A-Za-z0-9+/]+={0,2}$/.test(keydata)) return undefined
+  const preference = String(attributes.get('prefer-encrypt') || '').trim().toLowerCase()
+  if (preference && preference !== 'mutual' && preference !== 'nopreference') return undefined
+  return { addr, keydata, preferEncrypt: preference === 'mutual' }
+}
+
+export function parseAutocryptHeader(rawValue, from) {
+  const parsed = parseAutocryptValue(rawValue)
+  if (!parsed) return undefined
+  if (parsed.addr !== String(from || '').trim().toLowerCase()) return undefined
+  return parsed
+}
+
+/** Use the last valid Autocrypt header from a message's repeated headers. */
+export function parseAutocryptHeaders(values, from) {
+  let result
+  for (const value of values || []) {
+    const parsed = parseAutocryptHeader(value, from)
+    if (parsed) result = parsed
+  }
+  return result
+}
+
+/** Parse Autocrypt-Gossip values by each header's own addr; last valid wins. */
+export function parseAutocryptGossipHeaders(values) {
+  const byAddress = new Map()
+  for (const value of values || []) {
+    const parsed = parseAutocryptValue(value)
+    // Gossip has no preference attribute; ignore one if present rather than
+    // letting it alter encryption policy.
+    if (!parsed || parsed.preferEncrypt) continue
+    byAddress.set(parsed.addr, { ...parsed, preferEncrypt: false })
+  }
+  return [...byAddress.values()]
 }

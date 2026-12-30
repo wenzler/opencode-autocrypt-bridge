@@ -8,6 +8,7 @@ import { loadConfig } from '../src/config.js'
 import { armorToBase64, autocryptHeader } from '../src/headers.js'
 import { extractArmored, parseRawHeaders } from '../src/mime.js'
 import { resolveSessionRef } from '../src/session.js'
+import { innerHeaders } from './helpers.js'
 
 async function keyPair(email) {
   const pair = await openpgp.generateKey({
@@ -155,8 +156,14 @@ test('a matching Autocrypt fingerprint learns the key and sends an encrypted con
   assert.equal(h.sent.length, 1)
   assert.equal(h.sent[0].to, 'contact@example.net')
   const outer = parseRawHeaders(h.sent[0].raw)
-  assert.match(outer.get('autocrypt'), /addr=bot@example\.org/)
-  assert.equal(outer.get('chat-version'), '1.0')
+  // §5.3 minimal outer layout: protected metadata lives inside the ciphertext.
+  assert.equal(outer.get('subject'), '[...]')
+  assert.equal(outer.get('autocrypt'), undefined)
+  assert.equal(outer.get('chat-version'), undefined)
+  const inner = await innerHeaders(h.sent[0], bot)
+  assert.match(inner.get('autocrypt'), /addr=bot@example\.org/)
+  assert.equal(inner.get('chat-version'), '1.0')
+  assert.match(inner.get('subject'), /\[session:session-1\]/)
 
   const armored = extractArmored(h.sent[0].raw)
   assert.ok(armored, 'confirmation is PGP/MIME encrypted')
@@ -189,11 +196,12 @@ test('established replies keep the Autocrypt header and Chat-Version marker', as
   assert.equal(prompt.metadata.source, 'autocrypt-email')
   assert.equal(prompt.metadata.from, 'contact@example.net')
   assert.ok(prompt.metadata.sessionID)
-  const reply = parseRawHeaders(h.sent[1].raw)
+  const reply = await innerHeaders(h.sent[1], bot)
   assert.match(reply.get('autocrypt'), /addr=bot@example\.org/)
   assert.equal(reply.get('chat-version'), '1.0')
   assert.equal(reply.get('secure-join'), undefined)
   assert.match(h.sent[1].raw, /multipart\/encrypted/)
+  assert.equal(parseRawHeaders(h.sent[1].raw).get('autocrypt'), undefined)
 })
 
 test('subagent child sessions are excluded from the session catalog and aliases', async () => {
@@ -248,8 +256,8 @@ test('outbound subjects carry the session marker used for reply routing', async 
   await bridge.process(firstContactMail(contact))
 
   assert.equal(h.sent.length, 2)
-  assert.match(parseRawHeaders(h.sent[0].raw).get('subject'), /\[session:session-1\]/)
-  assert.match(parseRawHeaders(h.sent[1].raw).get('subject'), /\[session:session-1\]/)
+  assert.match((await innerHeaders(h.sent[0], bot)).get('subject'), /\[session:session-1\]/)
+  assert.match((await innerHeaders(h.sent[1], bot)).get('subject'), /\[session:session-1\]/)
   assert.deepEqual(h.prompted, ['session-1'])
   assert.equal(h.created.length, 1)
 })
@@ -276,7 +284,7 @@ test('a Delta Chat subject marker routes a reply to another existing session', a
 
   assert.deepEqual(h.prompted, ['session-1', 'ses_main'])
   assert.equal(h.created.length, 1)
-  assert.match(parseRawHeaders(h.sent.at(-1).raw).get('subject'), /\[session:ses_main\]/)
+  assert.match((await innerHeaders(h.sent.at(-1), bot)).get('subject'), /\[session:ses_main\]/)
 })
 
 test('thread headers route replies when a mail client drops the subject marker', async () => {
@@ -321,7 +329,7 @@ test('!use switches the email thread and prompts the remaining text there', asyn
   assert.deepEqual(h.prompted, ['session-1', 'ses_main'])
   assert.match(h.promptInputs[1].text, /Using session ses_main/)
   assert.match(h.promptInputs[1].text, /please inspect/)
-  assert.match(parseRawHeaders(h.sent.at(-1).raw).get('subject'), /\[session:ses_main\]/)
+  assert.match((await innerHeaders(h.sent.at(-1), bot)).get('subject'), /\[session:ses_main\]/)
 })
 
 test('!session #n switches using the number printed by !sessions', async () => {
@@ -349,7 +357,7 @@ test('!session #n switches using the number printed by !sessions', async () => {
 
   assert.deepEqual(h.prompted, ['session-1', 'ses_main'])
   assert.match(h.promptInputs[1].text, /please inspect/)
-  assert.match(parseRawHeaders(h.sent.at(-1).raw).get('subject'), /\[session:ses_main\]/)
+  assert.match((await innerHeaders(h.sent.at(-1), bot)).get('subject'), /\[session:ses_main\]/)
 })
 
 test('subject marker routes to a session outside the current Desktop project', async () => {
@@ -378,7 +386,7 @@ test('subject marker routes to a session outside the current Desktop project', a
   }))
 
   assert.deepEqual(h.prompted, ['session-1', 'ses_other_project'])
-  assert.match(parseRawHeaders(h.sent.at(-1).raw).get('subject'), /\[session:ses_other_project\]/)
+  assert.match((await innerHeaders(h.sent.at(-1), bot)).get('subject'), /\[session:ses_other_project\]/)
 })
 
 test('session aliases never move when another session becomes more recent', async () => {

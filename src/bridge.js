@@ -13,11 +13,14 @@ import {
   parseQuestionAnswers,
 } from './commands.js'
 import {
+  decryptMessage,
   decryptMessageWithPasswordDetailed,
   encryptMimeWithPassword,
+  hasUsableEncryptionKey,
   encryptMime,
   keyFingerprint,
   loadIdentity,
+  validatePeerKeyUpdate,
   validatePublicKey,
 } from './crypto.js'
 import {
@@ -40,11 +43,16 @@ import {
   formatMailbox,
   headerMessageId,
   headerValues,
+  HIDDEN_RECIPIENTS,
+  isEncrypted,
+  OUTER_SUBJECT_PLACEHOLDER,
+  outerHeaderProtection,
   parseRawHeaders,
+  randomizedOuterDate,
   safeFilename,
   safeHeaderValue,
 } from './mime.js'
-import { autocryptGossipHeader, autocryptHeader, parseAutocryptHeader } from './headers.js'
+import { autocryptGossipHeader, autocryptHeader, parseAutocryptGossipHeaders, parseAutocryptHeaders } from './headers.js'
 import {
   formatSessionDirectory,
   normalizeMessageId,
@@ -190,10 +198,18 @@ export const BRIDGE_WATCH_EVENTS = [
   'form.cancelled',
   'session.status',
   'session.idle',
+  'session.inbox.delivered',
   'session.text.delta',
+  'session.reasoning.delta',
+  'session.execution.started',
   'session.execution.succeeded',
   'session.execution.failed',
+  'session.step.started',
+  'session.step.ended',
   'session.step.failed',
+  'session.tool.called',
+  'session.tool.success',
+  'session.tool.failed',
 ]
 
 async function loadState(ctx) {
@@ -367,9 +383,12 @@ export async function createBridge(ctx, cfg, options = {}) {
   }
   const sender = options.sender || createSender(cfg)
   const queues = new Map()
-  const inFlight = new Set()
+  // Map of sessionID -> active prompt count. A session can have a steered or
+  // queued prompt admitted while an earlier prompt is still running.
+  const inFlight = new Map()
   const sessionStatus = new Map()
   const lastWatchNotify = new Map()
+  // Map of sessionID -> active prompt records in acceptance order.
   const progress = new Map()
   const watchAnnounced = new Map()
   const pendingWatch = new Map()
@@ -382,6 +401,7 @@ export async function createBridge(ctx, cfg, options = {}) {
   let flushingOutbox = false
   const announcedDecisions = new Set()
   const announcingQuestions = new Set()
+  const deliveredInboxes = new Set()
   let started = false
   let lastInboundSummary = ''
   const debugEnabled = Boolean(cfg.debug)
@@ -1336,22 +1356,193 @@ export async function createBridge(ctx, cfg, options = {}) {
     return final.slice(shared).trim()
   }
 
-  /** Send throttled working updates while one prompted session is running. */
+  function activePrompts(sessionID) {
+    return progress.get(sessionID) || []
+  }
+
+  /** The newest prompt whose acceptance allows streamed deltas to be routed. */
+  function progressSink(sessionID) {
+    const list = activePrompts(sessionID)
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      if (list[i]?.acceptDeltas !== false) return list[i]
+    }
+    return null
+  }
+
+  function progressInterval() {
+    const configured = Number(cfg.remote.progressIntervalMs)
+    return Number.isFinite(configured) && configured >= 0 ? configured : 20_000
+  }
+
+  function registerProgress(active) {
+    const list = activePrompts(active.sessionID).slice()
+    list.push(active)
+    progress.set(active.sessionID, list)
+    startProgressTimer(active)
+  }
+
+  function unregisterProgress(active) {
+    if (!active) return
+    if (active.timer) {
+      clearInterval(active.timer)
+      active.timer = null
+    }
+    const list = activePrompts(active.sessionID)
+    if (!list.includes(active)) return
+    const next = list.filter((entry) => entry !== active)
+    if (next.length) progress.set(active.sessionID, next)
+    else progress.delete(active.sessionID)
+  }
+
+  /** Periodic working status covers long tool calls and reasoning-only steps. */
+  function startProgressTimer(active) {
+    if (active.sendProgress === false) return
+    const interval = progressInterval()
+    if (!Number.isFinite(interval) || interval <= 0) return
+    active.timer = setInterval(() => {
+      if (retired || controller.signal.aborted) return
+      if (progressSink(active.sessionID) !== active) return
+      if (active.sendProgress === false || active.sending || active.acceptDeltas === false) return
+      if (!active.activity) active.activity = 'Still working…'
+      void maybeSendProgress(active, { activityOnly: true }).catch((error) => {
+        debug('progress', 'failed', `session=${active.sessionID} error=${error?.message || error}`)
+      })
+    }, Math.max(1000, Math.min(interval, 60_000)))
+    active.timer.unref?.()
+  }
+
+  function handleInboxDelivered(data = {}) {
+    const sessionID = String(data.sessionID || '')
+    const inboxID = String(data.inboxID || '')
+    if (!sessionID || !inboxID) return
+    deliveredInboxes.add(inboxID)
+    pruneSet(deliveredInboxes)
+    for (const active of activePrompts(sessionID)) {
+      if (active.promptId === inboxID || active.userMessageID === inboxID) {
+        active.awaitingDelivery = false
+        active.acceptDeltas = true
+        debug('event', 'inbox-delivered', `session=${sessionID} inboxID=${inboxID}`)
+      }
+    }
+  }
+
+  function progressActivityLabel(event) {
+    const data = event.data || {}
+    switch (event.type) {
+      case 'session.tool.called': {
+        const raw = data.name || data.tool || data.native?.name || data.native?.tool || ''
+        const name = String(raw).replace(/[\s\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 60)
+        return name ? `Running tool ${name}…` : 'Running a tool…'
+      }
+      case 'session.tool.success': return 'Tool call completed.'
+      case 'session.tool.failed': return 'Tool call failed; continuing…'
+      case 'session.step.started': return 'Starting the next step…'
+      case 'session.step.ended': return 'Step completed.'
+      case 'session.execution.started': return 'Starting work…'
+      case 'session.reasoning.delta': return 'Thinking…'
+      default: return ''
+    }
+  }
+
+  async function handleProgressActivity(event) {
+    if (emailDisabled()) return
+    const data = event.data || {}
+    const sessionID = String(data.sessionID || '')
+    const label = progressActivityLabel(event)
+    const active = progressSink(sessionID)
+    if (!active || !label) return
+    if (active.acceptDeltas === false || active.sendProgress === false) return
+    const changed = active.activity !== label
+    if (active.lastActivityLabel !== label) {
+      active.lastActivityLabel = label
+      debug('event', 'activity', `type=${event.type} session=${sessionID} label=${label}`)
+    }
+    active.activity = label
+    // Reasoning deltas can be very frequent; only the interval timer or a
+    // label transition needs to consider a mail.
+    if (!changed) return
+    await maybeSendProgress(active)
+  }
+
+  /** Send throttled answer text or a short activity status for the active run. */
+  async function maybeSendProgress(active, { activityOnly = false } = {}) {
+    if (!active || active.sendProgress === false || active.acceptDeltas === false || active.sending) return
+    if (progressSink(active.sessionID) !== active) return
+    const interval = progressInterval()
+    const now = Date.now()
+    const elapsed = now - active.lastSentAt
+    if (elapsed < interval) {
+      debug('progress', 'throttled', `session=${active.sessionID} elapsedMs=${elapsed} intervalMs=${interval}`)
+      return
+    }
+    const cut = active.text.length
+    const chunk = active.text.slice(active.sentLength, cut).trim()
+    let progressText = ''
+    let sentText = false
+    if (chunk) {
+      progressText = chunk
+      sentText = true
+    } else if (active.activity) {
+      progressText = active.activity
+    } else if (activityOnly) {
+      progressText = 'Still working…'
+    }
+    if (!progressText) return
+    active.sending = true
+    try {
+      debug(
+        'progress',
+        'sending',
+        `session=${active.sessionID} kind=${sentText ? 'text' : 'activity'} chars=${progressText.length} `
+          + `total=${cut} preview="${responsePreview(progressText, 120)}"`,
+      )
+      const progressHeaders = ['X-OpenCode-Notice: progress']
+      if (active.debugSelfTest) progressHeaders.push(`X-OpenCode-Debug-Progress: ${active.debugSelfTest}`)
+      await transmit({
+        to: active.from,
+        sessionID: active.sessionID,
+        inReplyTo: active.inReplyTo,
+        subject: active.subject,
+        headers: progressHeaders,
+        text: `[Working on ${active.sessionID}…]\n\n${progressText}`,
+        allowSelf: Boolean(active.allowSelf),
+        peerKey: active.allowSelf ? active.peerKey : '',
+      })
+      if (sentText) active.sentLength = cut
+      active.activity = ''
+      active.lastSentAt = Date.now()
+      active.sentWorking = true
+      debug(
+        'progress',
+        'sent',
+        `session=${active.sessionID} kind=${sentText ? 'text' : 'activity'} chars=${progressText.length} `
+          + `sentTotal=${active.sentLength}`,
+      )
+    } catch (error) {
+      debug('progress', 'failed', `session=${active.sessionID} error=${error?.message || error}`)
+      throw error
+    } finally {
+      active.sending = false
+    }
+  }
+
   async function handleProgressEvent(event) {
     if (emailDisabled()) return
     const data = event.data || {}
     const sessionID = String(data.sessionID || '')
-    const active = progress.get(sessionID)
+    const active = progressSink(sessionID)
     if (!active || String(data.field || 'text') !== 'text') {
       if (sessionID && !deltaIgnoredLogged.has(sessionID)) {
         deltaIgnoredLogged.add(sessionID)
         pruneSet(deltaIgnoredLogged)
-        debug('event', 'delta-ignored', `session=${sessionID} reason=${active ? 'non-text-field' : 'no-active-prompt-buffer'}`)
+        const waiting = activePrompts(sessionID).some((entry) => entry.acceptDeltas === false)
+        const reason = waiting ? 'awaiting-queued-delivery' : (active ? 'non-text-field' : 'no-active-prompt-buffer')
+        debug('event', 'delta-ignored', `session=${sessionID} reason=${reason}`)
       }
       return
     }
     // Deltas are ephemeral and may be emitted before prompt() resolves. The
-    // per-run buffer is now installed before prompt(), so only the message-ID
+    // per-run buffer is installed before prompt(), so only the message-ID
     // guard is needed to reject echoes of the inbound user message.
     const assistantMessageID = String(data.assistantMessageID || '')
     if (assistantMessageID && assistantMessageID === active.userMessageID) {
@@ -1385,49 +1576,13 @@ export async function createBridge(ctx, cfg, options = {}) {
     // With progressive mail disabled the buffer still feeds the final mail,
     // but no working mail is emitted.
     if (active.sendProgress === false || active.sending) return
-    const configuredInterval = Number(cfg.remote.progressIntervalMs)
-    const interval = Number.isFinite(configuredInterval) && configuredInterval >= 0
-      ? configuredInterval
-      : 20_000
-    const now = Date.now()
-    const elapsed = now - active.lastSentAt
-    if (elapsed < interval) {
-      debug('progress', 'throttled', `session=${sessionID} elapsedMs=${elapsed} intervalMs=${interval}`)
-      return
-    }
-    const cut = active.text.length
-    const chunk = active.text.slice(active.sentLength, cut).trim()
-    if (!chunk) return
-    active.sending = true
-    try {
-      debug('progress', 'sending', `session=${sessionID} chars=${chunk.length} total=${cut} preview="${responsePreview(chunk, 120)}"`)
-      const progressHeaders = ['X-OpenCode-Notice: progress']
-      if (active.debugSelfTest) progressHeaders.push(`X-OpenCode-Debug-Progress: ${active.debugSelfTest}`)
-      await transmit({
-        to: active.from,
-        sessionID,
-        inReplyTo: active.inReplyTo,
-        subject: active.subject,
-        headers: progressHeaders,
-        text: `[Working on ${sessionID}…]\n\n${chunk}`,
-        allowSelf: Boolean(active.allowSelf),
-        peerKey: active.allowSelf ? active.peerKey : '',
-      })
-      active.sentLength = cut
-      active.lastSentAt = Date.now()
-      debug('progress', 'sent', `session=${sessionID} chars=${chunk.length} sentTotal=${active.sentLength}`)
-    } catch (error) {
-      debug('progress', 'failed', `session=${sessionID} error=${error?.message || error}`)
-      throw error
-    } finally {
-      active.sending = false
-    }
+    await maybeSendProgress(active)
   }
 
   async function handleEvent(event) {
     if (retired || controller.signal.aborted) return
     const data = event.data || {}
-    if (event.type !== 'session.text.delta') {
+    if (event.type !== 'session.text.delta' && event.type !== 'session.reasoning.delta') {
       debug('event', 'received', `type=${event.type} session=${data.sessionID || ''}`)
     }
     switch (event.type) {
@@ -1436,7 +1591,15 @@ export async function createBridge(ctx, cfg, options = {}) {
       case 'form.created': return handleFormCreated(data)
       case 'form.replied': return handleFormSettled(data, 'form.replied')
       case 'form.cancelled': return handleFormSettled(data, 'form.cancelled')
+      case 'session.inbox.delivered': return handleInboxDelivered(data)
       case 'session.text.delta': return handleProgressEvent(event)
+      case 'session.reasoning.delta':
+      case 'session.tool.called':
+      case 'session.tool.success':
+      case 'session.tool.failed':
+      case 'session.step.started':
+      case 'session.step.ended':
+      case 'session.execution.started': return handleProgressActivity(event)
       case 'session.status':
       case 'session.idle':
       case 'session.execution.succeeded':
@@ -1521,11 +1684,55 @@ export async function createBridge(ctx, cfg, options = {}) {
     return { learned, establishedNow }
   }
 
+  /** Import signed/encrypted Autocrypt-Gossip keys for pinned/allowed contacts. */
+  async function learnGossip(from, values, directAutocrypt) {
+    if (!values?.length) return
+    for (const entry of parseAutocryptGossipHeaders(values)) {
+      if (!entry?.addr || !entry.keydata || !allowed(entry.addr)) continue
+      // The sender's direct Autocrypt header is authoritative for the sender.
+      if (entry.addr === from && directAutocrypt?.keydata && entry.keydata !== directAutocrypt.keydata) continue
+      const existing = state.data.peers[entry.addr]
+      if (existing?.keydata === entry.keydata) continue
+      if (cfg.pinned.fingerprint && entry.addr === cfg.pinned.contact) {
+        try {
+          await validatePeerKeyUpdate(entry.keydata, cfg.pinned.fingerprint)
+        } catch (error) {
+          debug('trust', 'gossip-rejected', `addr=${entry.addr} reason=${error.message}`)
+          continue
+        }
+      } else {
+        try {
+          await validatePublicKey(entry.keydata)
+        } catch {
+          continue
+        }
+      }
+      state.data.peers[entry.addr] = {
+        keydata: entry.keydata,
+        preferEncrypt: false,
+        seenAt: Date.now(),
+        autocrypt: true,
+        gossip: true,
+      }
+      await state.save()
+      debug('trust', 'gossip-learn', `addr=${entry.addr} by=${from}`)
+      log(`Learned Autocrypt-Gossip key for ${entry.addr}`)
+    }
+  }
+
+  async function firstUsableEncryptionKey(...candidates) {
+    for (const candidate of candidates) {
+      if (await hasUsableEncryptionKey(candidate)) return candidate
+    }
+    return ''
+  }
+
   async function protect(inner, to, encrypt = true, explicitPeerKey = '') {
     let body = inner.body
     let contentType = inner.contentType
-    const peerKey = explicitPeerKey || cfg.pinned.keyB64 || state.data.peers[to]?.keydata
     if (!encrypt) return { body, contentType }
+    const peerKey = explicitPeerKey
+      || await firstUsableEncryptionKey(state.data.peers[to]?.keydata, cfg.pinned.keyB64)
     // Only an explicit bootstrap request may be cleartext. Replies, commands,
     // receipts and file sends fail closed when no trusted key is available.
     if (!peerKey) {
@@ -1685,28 +1892,43 @@ export async function createBridge(ctx, cfg, options = {}) {
     const domain = cfg.address.split('@')[1] || 'localhost'
     const messageId = `${Date.now()}.${randomUUID()}@${domain}`
     const date = new Date().toUTCString()
+    const outerDate = randomizedOuterDate()
     const baseSubject = subject || (inReplyTo ? `Re: Message from ${cfg.displayName}` : `Message from ${cfg.displayName}`)
     const finalSubject = withSessionSubject(baseSubject, sessionID)
     const subjectHeader = encodeHeader(safeHeaderValue(finalSubject, 1000))
     const replyId = headerMessageId(inReplyTo)
-    const receiptHeaders = cfg.remote?.readReceipts === false
-      ? []
-      : [
+    const receiptHeaders = encrypt && cfg.remote?.readReceipts !== false
+      ? [
         // RFC 8098 for ordinary mail clients; Delta Chat reads the Chat- form.
+        // Both stay in the protected inner headers on encrypted mail.
         `Disposition-Notification-To: ${cfg.address}`,
         `Chat-Disposition-Notification-To: ${cfg.address}`,
       ]
-    // Delta Chat stores routing and receipt metadata in the protected inner
-    // headers of encrypted PGP/MIME mail. Keep outer headers too for ordinary
-    // mail clients that only inspect the envelope.
+      : []
+    const idHeader = headerMessageId(messageId)
+    const realTo = `<${to}>`
+    const autocryptInner = encrypt
+      ? [`Autocrypt: ${autocryptHeader(cfg.address, identity.publicB64, cfg.key.preferEncryptMutual)}`]
+      : []
+    // Delta Chat §5.3: encrypted mail keeps only minimal outer routing headers;
+    // the real routing, subject, date, Autocrypt key and metadata are protected
+    // inner headers, with HP-Outer recording the exact outer copies.
     const innerHeaders = encrypt
       ? [
         `From: ${formatMailbox(cfg.displayName, cfg.address)}`,
-        `To: <${to}>`,
+        `To: ${realTo}`,
         `Subject: ${subjectHeader}`,
         `Date: ${date}`,
-        `Message-ID: ${headerMessageId(messageId)}`,
+        `Message-ID: ${idHeader}`,
+        ...outerHeaderProtection({
+          from: cfg.address,
+          to: HIDDEN_RECIPIENTS,
+          subjectHeader: OUTER_SUBJECT_PLACEHOLDER,
+          date: outerDate,
+          messageIdHeader: idHeader,
+        }),
         ...(replyId ? [`In-Reply-To: ${replyId}`, `References: ${replyId}`] : []),
+        ...autocryptInner,
         'Chat-Version: 1.0',
         ...receiptHeaders,
         ...headers,
@@ -1726,14 +1948,21 @@ export async function createBridge(ctx, cfg, options = {}) {
     const raw = buildMail({
       cfg,
       to,
-      subject: finalSubject,
+      subject: encrypt ? OUTER_SUBJECT_PLACEHOLDER : finalSubject,
+      toHeader: encrypt ? HIDDEN_RECIPIENTS : undefined,
       inReplyTo,
       messageId,
-      date,
-      publicB64: identity.publicB64,
+      date: encrypt ? outerDate : date,
+      // Encrypted mail carries From and Autocrypt inside the protected MIME
+      // root; the outer From is the bare address required by Delta Chat.
+      from: encrypt ? cfg.address : undefined,
+      publicB64: encrypt ? undefined : identity.publicB64,
       contentType: protectedBody.contentType,
       body: protectedBody.body,
-      headers: [...headers, ...receiptHeaders],
+      headers: encrypt ? [] : [...headers, ...receiptHeaders],
+      chatVersion: !encrypt,
+      bridgeMarker: !encrypt,
+      includeThread: !encrypt,
     })
     const encrypted = protectedBody.contentType.includes('encrypted')
     if (retired || controller.signal.aborted || (leaseAttempted && !leaseHeld)) {
@@ -1783,36 +2012,70 @@ export async function createBridge(ctx, cfg, options = {}) {
     return { delivery, queued, messageId, encrypted, subject: finalSubject, bytes: raw.length, preview }
   }
 
-  /** Send an RFC 8098 MDN that is also a Delta Chat-compatible receipt. */
+  /** Send an RFC 8098 MDN in the Delta Chat §16.2 protected shape. */
   async function sendReadReceipt(to, originalMessageID) {
     if (cfg.remote?.readReceipts === false) return
-    // Final-Recipient identifies the mailbox that received the original mail,
-    // i.e. this bridge, not the address the MDN is being sent to.
-    const finalRecipient = String(cfg.address || '').replace(/[\r\n]/g, '')
-    const receipt = buildReadReceiptMime({ originalMessageID, recipient: finalRecipient })
-    const protectedBody = await protect(receipt, to)
     const domain = cfg.address.split('@')[1] || 'localhost'
     const messageId = `${Date.now()}.${randomUUID()}@${domain}`
+    const idHeader = headerMessageId(messageId)
+    const date = new Date().toUTCString()
+    const outerDate = randomizedOuterDate()
+    const subject = 'Receipt Notification'
+    const subjectHeader = encodeHeader(safeHeaderValue(subject, 1000))
     const id = normalizeMessageId(originalMessageID).replace(/[\r\n]/g, '')
-    const raw = buildMail({
-      cfg,
-      to,
-      subject: 'Receipt Notification',
-      messageId,
-      publicB64: identity.publicB64,
-      contentType: protectedBody.contentType,
-      body: protectedBody.body,
+    // §16.2: an MDN is always asymmetric. If the contact has no usable key,
+    // encrypt and send the receipt to self only rather than leaking it.
+    let recipient = to
+    let peerKey = await firstUsableEncryptionKey(state.data.peers[to]?.keydata, cfg.pinned.keyB64)
+    if (!peerKey) {
+      recipient = cfg.address
+      peerKey = identity.publicB64
+    }
+    const realTo = `<${recipient}>`
+    const receipt = buildReadReceiptMime({
+      originalMessageID,
+      protectedHeaders: true,
       headers: [
+        `From: ${formatMailbox(cfg.displayName, cfg.address)}`,
+        `To: ${realTo}`,
+        `Subject: ${subjectHeader}`,
+        `Date: ${date}`,
+        `Message-ID: ${idHeader}`,
+        ...outerHeaderProtection({
+          from: cfg.address,
+          to: HIDDEN_RECIPIENTS,
+          subjectHeader: OUTER_SUBJECT_PLACEHOLDER,
+          date: outerDate,
+          messageIdHeader: idHeader,
+        }),
+        `Autocrypt: ${autocryptHeader(cfg.address, identity.publicB64, cfg.key.preferEncryptMutual)}`,
+        'Chat-Version: 1.0',
         'Auto-Submitted: auto-replied',
         `X-OpenCode-Read-Receipt: ${id}`,
       ],
     })
+    const protectedBody = await protect(receipt, recipient, true, peerKey)
     // RFC 8098: an MDN must not request another MDN and must use a null
     // envelope sender so no delivery status notification bounces back.
-    debug('receipt', 'send', `to=${to} originalMessageID=${id} bytes=${raw.length}`)
-    await sender.send(raw, to, { envelopeFrom: '' })
-    debug('receipt', 'sent', `to=${to} originalMessageID=${id}`)
-    log(`Sent read receipt to ${to} for ${id}`)
+    const raw = buildMail({
+      cfg,
+      to: recipient,
+      subject: OUTER_SUBJECT_PLACEHOLDER,
+      toHeader: HIDDEN_RECIPIENTS,
+      date: outerDate,
+      messageId,
+      from: cfg.address,
+      contentType: protectedBody.contentType,
+      body: protectedBody.body,
+      headers: [],
+      chatVersion: false,
+      bridgeMarker: false,
+      includeThread: false,
+    })
+    debug('receipt', 'send', `to=${recipient} originalMessageID=${id} selfOnly=${recipient !== to} bytes=${raw.length}`)
+    await sender.send(raw, recipient, { envelopeFrom: '' })
+    debug('receipt', 'sent', `to=${recipient} originalMessageID=${id}`)
+    log(`Sent read receipt to ${recipient}${recipient !== to ? ' (self only)' : ''} for ${id}`)
   }
 
   async function handleReadReceipt(from, receipt) {
@@ -2042,45 +2305,72 @@ export async function createBridge(ctx, cfg, options = {}) {
   async function sendSecureJoinRequestPubkey(to, auth) {
     // Bob's v3 request is symmetric and deliberately unsigned: Alice proves
     // herself by returning a signed pubkey encrypted with the same secret.
+    const messageId = `${Date.now()}.${randomUUID()}@${cfg.address.split('@')[1] || 'localhost'}`
+    const idHeader = headerMessageId(messageId)
+    const date = new Date().toUTCString()
+    const outerDate = randomizedOuterDate()
+    const subjectHeader = encodeHeader(safeHeaderValue('Secure-Join', 1000))
+    // §18.4 symmetric SecureJoin inner shape: no From, no Autocrypt, hidden
+    // recipients, real Date, Secure-Join step/auth and bot Auto-Submitted.
     const inner = buildInnerMime({
       text: 'Secure-Join',
+      protectedHeaders: true,
       headers: [
-        `From: <${cfg.address}>`,
-        `To: <${to}>`,
-        'Subject: Secure-Join',
+        `To: ${HIDDEN_RECIPIENTS}`,
+        `Date: ${date}`,
+        `Message-ID: ${idHeader}`,
+        `Subject: ${subjectHeader}`,
         'Secure-Join: vc-request-pubkey',
         `Secure-Join-Auth: ${auth}`,
+        'Auto-Submitted: auto-generated',
         'Chat-Version: 1.0',
       ],
     })
     const armored = await encryptMimeWithPassword(inner.entity, secureJoinSecret(auth), undefined)
     const pgp = buildPgpMime(armored)
-    const messageId = `${Date.now()}.${randomUUID()}@${cfg.address.split('@')[1] || 'localhost'}`
     const raw = buildMail({
       cfg,
       to,
-      subject: 'Chat: Secure-Join',
+      subject: OUTER_SUBJECT_PLACEHOLDER,
+      toHeader: HIDDEN_RECIPIENTS,
       messageId,
+      date: outerDate,
       contentType: pgp.contentType,
       body: pgp.body,
-      from: `<${cfg.address}>`,
-      headers: [
-        'Secure-Join: vc-request-pubkey',
-        `Secure-Join-Auth: ${auth}`,
-        'X-OpenCode-SecureJoin: vc-request-pubkey',
-      ],
+      from: cfg.address,
+      headers: [],
+      chatVersion: false,
+      bridgeMarker: false,
+      includeThread: false,
     })
     await sender.send(raw, to)
     log(`Sent SecureJoin vc-request-pubkey to ${to}`)
   }
 
   async function sendSecureJoinRequestWithAuth(to, auth, peerKeyB64) {
+    const messageId = `${Date.now()}.${randomUUID()}@${cfg.address.split('@')[1] || 'localhost'}`
+    const idHeader = headerMessageId(messageId)
+    const date = new Date().toUTCString()
+    const outerDate = randomizedOuterDate()
+    const subjectHeader = encodeHeader(safeHeaderValue('Secure-Join', 1000))
+    const realTo = `<${to}>`
     const inner = buildInnerMime({
       text: 'Secure-Join',
+      protectedHeaders: true,
       headers: [
-        `From: "${String(cfg.displayName || '').replace(/"/g, '')}" <${cfg.address}>`,
-        `To: <${to}>`,
-        'Subject: Secure-Join',
+        `From: ${formatMailbox(cfg.displayName, cfg.address)}`,
+        `To: ${realTo}`,
+        `Subject: ${subjectHeader}`,
+        `Date: ${date}`,
+        `Message-ID: ${idHeader}`,
+        ...outerHeaderProtection({
+          from: cfg.address,
+          to: HIDDEN_RECIPIENTS,
+          subjectHeader: OUTER_SUBJECT_PLACEHOLDER,
+          date: outerDate,
+          messageIdHeader: idHeader,
+        }),
+        'Auto-Submitted: auto-generated',
         'Secure-Join: vc-request-with-auth',
         `Secure-Join-Auth: ${auth}`,
         `Secure-Join-Fingerprint: ${selfFingerprint}`,
@@ -2094,21 +2384,20 @@ export async function createBridge(ctx, cfg, options = {}) {
     })
     const armored = await encryptMime(inner.entity, identity, [peerKeyB64])
     const pgp = buildPgpMime(armored)
-    const messageId = `${Date.now()}.${randomUUID()}@${cfg.address.split('@')[1] || 'localhost'}`
     const raw = buildMail({
       cfg,
       to,
-      subject: 'Chat: Secure-Join',
+      subject: OUTER_SUBJECT_PLACEHOLDER,
+      toHeader: HIDDEN_RECIPIENTS,
       messageId,
-      publicB64: identity.publicB64,
+      date: outerDate,
+      from: cfg.address,
       contentType: pgp.contentType,
       body: pgp.body,
-      headers: [
-        'Secure-Join: vc-request-with-auth',
-        `Secure-Join-Auth: ${auth}`,
-        `Secure-Join-Fingerprint: ${selfFingerprint}`,
-        'X-OpenCode-SecureJoin: vc-request-with-auth',
-      ],
+      headers: [],
+      chatVersion: false,
+      bridgeMarker: false,
+      includeThread: false,
     })
     await sender.send(raw, to)
     log(`Sent SecureJoin vc-request-with-auth to ${to}`)
@@ -2136,7 +2425,7 @@ export async function createBridge(ctx, cfg, options = {}) {
     const step = secureJoinFrom(outer, inner, false)
     if (step?.step !== 'vc-pubkey' || step.auth !== invite.auth) return false
 
-    const autocrypt = parseAutocryptHeader(inner.get('autocrypt'), cfg.pinned.contact)
+    const autocrypt = parseAutocryptHeaders(headerValues(opened.data, 'autocrypt'), cfg.pinned.contact)
     const bootstrap = cfg.pinned.keyB64 || state.data.peers[cfg.pinned.contact]?.keydata || ''
     const peerKey = autocrypt?.keydata || bootstrap
     if (!peerKey) return false
@@ -2676,6 +2965,8 @@ export async function createBridge(ctx, cfg, options = {}) {
     const messageId = `${Date.now()}.${randomUUID()}@${domain}`
     const subject = withSessionSubject(`Debug self-test (${mode}) ${id.slice(0, 8)}`, targetSession)
     const date = new Date(now).toUTCString()
+    const outerDate = randomizedOuterDate(now)
+    const idHeader = headerMessageId(messageId)
     const subjectHeader = encodeHeader(safeHeaderValue(subject, 1000))
     const inner = buildInnerMime({
       text: `OpenCode Autocrypt Bridge debug self-test (${mode})\nProbe: ${id}\n\n${text}`,
@@ -2684,7 +2975,15 @@ export async function createBridge(ctx, cfg, options = {}) {
         `To: <${cfg.address}>`,
         `Subject: ${subjectHeader}`,
         `Date: ${date}`,
-        `Message-ID: ${headerMessageId(messageId)}`,
+        `Message-ID: ${idHeader}`,
+        ...outerHeaderProtection({
+          from: cfg.address,
+          to: HIDDEN_RECIPIENTS,
+          subjectHeader: OUTER_SUBJECT_PLACEHOLDER,
+          date: outerDate,
+          messageIdHeader: idHeader,
+        }),
+        `Autocrypt: ${autocryptHeader(cfg.address, identity.publicB64, cfg.key.preferEncryptMutual)}`,
         'Chat-Version: 1.0',
         `X-OpenCode-Debug-Probe: ${id}`,
         `X-OpenCode-Debug-Mode: ${mode}`,
@@ -2698,16 +2997,17 @@ export async function createBridge(ctx, cfg, options = {}) {
       raw = buildMail({
         cfg,
         to: cfg.address,
-        subject,
+        subject: OUTER_SUBJECT_PLACEHOLDER,
+        toHeader: HIDDEN_RECIPIENTS,
         messageId,
-        date,
-        publicB64: identity.publicB64,
+        date: outerDate,
+        from: cfg.address,
         contentType: pgp.contentType,
         body: pgp.body,
-        headers: [
-          `X-OpenCode-Debug-Probe: ${id}`,
-          `X-OpenCode-Debug-Mode: ${mode}`,
-        ],
+        headers: [],
+        chatVersion: false,
+        bridgeMarker: false,
+        includeThread: false,
       })
     } catch (error) {
       probe.state = 'failed'
@@ -2769,24 +3069,31 @@ export async function createBridge(ctx, cfg, options = {}) {
     await enqueue(sessionID, async () => {
       const current = sessionStatus.get(sessionID)
       const wasBusy = inFlight.has(sessionID) || current === 'busy' || current === 'retry'
-      inFlight.add(sessionID)
+      inFlight.set(sessionID, Number(inFlight.get(sessionID) || 0) + 1)
       const finalSubject = withSessionSubject(`Re: Message from ${cfg.displayName}`, sessionID)
       const active = {
         from: cfg.address,
         sessionID,
         inReplyTo: message.messageId,
         subject: finalSubject,
+        promptId,
         userMessageID: promptId,
         sendProgress: cfg.remote.progress !== false,
         startedAt: Date.now(),
         lastSentAt: Date.now(),
+        acceptDeltas: true,
+        awaitingDelivery: false,
         text: '',
         sentLength: 0,
+        sentWorking: false,
+        activity: '',
+        lastActivityLabel: '',
+        timer: null,
         allowSelf: true,
         peerKey: identity.publicB64,
         debugSelfTest: probe.id,
       }
-      progress.set(sessionID, active)
+      registerProgress(active)
       try {
         debug('selftest', 'session-prompt', `id=${probe.id.slice(0, 8)} session=${sessionID} chars=${text.length} preview="${responsePreview(text, 120)}" busy=${wasBusy}`)
         assertNotStopping()
@@ -2808,13 +3115,22 @@ export async function createBridge(ctx, cfg, options = {}) {
         debug('selftest', 'session-wait-done', `id=${probe.id.slice(0, 8)} session=${sessionID}`)
         const messages = await ctx.session.context({ sessionID })
         const index = messages.findIndex((entry) => entry.id === active.userMessageID)
-        const assistantMessages = (index < 0 ? [] : messages.slice(index + 1))
+        let end = messages.length
+        if (index >= 0) {
+          for (let i = index + 1; i < messages.length; i += 1) {
+            if (messages[i]?.type === 'user') {
+              end = i
+              break
+            }
+          }
+        }
+        const assistantMessages = (index < 0 ? [] : messages.slice(index + 1, end))
           .filter((entry) => entry.type === 'assistant' && !entry.error)
         const replies = assistantMessages
           .flatMap((entry) => entry.content.filter((part) => part.type === 'text').map((part) => part.text))
           .join('\n\n')
           .trim()
-        const sentProgress = Boolean(active.sentLength)
+        const sentProgress = Boolean(active.sentWorking || active.sentLength)
         const mailedText = active.text.slice(0, active.sentLength)
         const finalSource = replies || active.text
         const remaining = unreportedRemainder(finalSource, mailedText)
@@ -2844,11 +3160,16 @@ export async function createBridge(ctx, cfg, options = {}) {
         probe.updatedAt = Date.now()
         debug('selftest', 'session-failed', `id=${probe.id.slice(0, 8)} ${probe.lastError}`)
       } finally {
-        progress.delete(sessionID)
-        inFlight.delete(sessionID)
-        pruneMap(sessionStatus)
-        sessionStatus.set(sessionID, 'idle')
-        await flushPendingWatch(sessionID, [])
+        unregisterProgress(active)
+        const remainingCount = Math.max(0, Number(inFlight.get(sessionID) || 0) - 1)
+        if (remainingCount > 0) {
+          inFlight.set(sessionID, remainingCount)
+        } else {
+          inFlight.delete(sessionID)
+          pruneMap(sessionStatus)
+          sessionStatus.set(sessionID, 'idle')
+          await flushPendingWatch(sessionID, [])
+        }
       }
     })
   }
@@ -2861,13 +3182,37 @@ export async function createBridge(ctx, cfg, options = {}) {
     } catch {
       return false
     }
+    const outerFrom = emailFromHeader(headers.get('from'))
+    if (outerFrom !== cfg.address) return false
+    const hasMarker = (candidate) => Boolean(
+      candidate.get(DEBUG_PROBE_HEADER)
+      || candidate.get(DEBUG_ECHO_HEADER)
+      || candidate.get(DEBUG_RESULT_HEADER)
+      || candidate.get(DEBUG_PROGRESS_HEADER),
+    )
+    if (!hasMarker(headers)) {
+      // Delta Chat §5.3 puts custom headers in the encrypted inner part. Only
+      // self-addressed encrypted mail can be a loopback probe; decrypt and
+      // check the signature before trusting the inner marker.
+      if (!isEncrypted(headers)) return false
+      try {
+        const armored = extractArmored(raw)
+        if (!armored) return false
+        const opened = await decryptMessage(armored, identity, identity.publicB64)
+        if (!opened.signatureVerified) return false
+        const innerHeaders = parseRawHeaders(opened.data)
+        if (!hasMarker(innerHeaders)) return false
+        headers = innerHeaders
+      } catch {
+        return false
+      }
+    }
     const probeHeader = String(headers.get(DEBUG_PROBE_HEADER) || '').trim()
     const echoHeader = String(headers.get(DEBUG_ECHO_HEADER) || '').trim()
     const resultHeader = String(headers.get(DEBUG_RESULT_HEADER) || '').trim()
     const progressHeader = String(headers.get(DEBUG_PROGRESS_HEADER) || '').trim()
     const probeId = probeHeader || echoHeader || resultHeader || progressHeader
     if (!probeId || probeId !== activeSelfTest.id) return false
-    const outerFrom = emailFromHeader(headers.get('from'))
     if (outerFrom !== cfg.address) {
       debug('selftest', 'reject-sender', `probe=${probeId.slice(0, 8)} from=${outerFrom || 'unknown'}`)
       return false
@@ -2944,7 +3289,8 @@ export async function createBridge(ctx, cfg, options = {}) {
     return true
   }
 
-  async function processIncoming(raw) {
+  async function processIncoming(raw, options = {}) {
+    const awaitPrompt = Boolean(options.awaitPrompt)
     if (leaseAttempted && !leaseHeld) return false
     if (retired || controller.signal.aborted) return true
     lastInboundSummary = rawInboundSummary(raw)
@@ -3027,7 +3373,7 @@ export async function createBridge(ctx, cfg, options = {}) {
       }
       // MDNs are idempotent and must survive a rescan even after their message
       // id was marked seen, so old receipts can be backfilled after a parser fix.
-      if (message.mdn) {
+      if (message.mdn && !message.keyupdate) {
         await handleReadReceipt(from, message.mdn)
         return done()
       }
@@ -3055,12 +3401,18 @@ export async function createBridge(ctx, cfg, options = {}) {
           : `chars=${String(message.text || '').length} preview="${responsePreview(message.text, 120)}"`,
       )
       const { establishedNow } = await learnPeer(from, message.autocrypt)
+      if (message.gossip?.length) await learnGossip(from, message.gossip, message.autocrypt)
       if (message.wantsReceipt) {
         try {
           await sendReadReceipt(message.receiptTarget || from, message.messageId)
         } catch (error) {
           log(`Could not send read receipt: ${error.message}`)
         }
+      }
+      if (message.keyupdate) {
+        debug('inbound', 'keyupdate', `from=${from} messageId=${message.messageId}`)
+        log(`Processed keyupdate from ${from}`)
+        return done()
       }
       if (command && DECISION_COMMANDS.has(command.command)) {
         await answerDecision(from, message, command)
@@ -3123,6 +3475,15 @@ export async function createBridge(ctx, cfg, options = {}) {
         await sendCommandReply(from, message, '', resolution.note || 'Email bridge is disabled; use !use <session> to re-enable it', 'session-disabled')
         return done()
       }
+      const forcedDelivery = command?.command === 'queue'
+        ? 'queue'
+        : command?.command === 'steer'
+          ? 'steer'
+          : ''
+      if (forcedDelivery && !command.rest) {
+        await sendCommandReply(from, message, sessionID, `Usage: !${command.command} <instruction>`, 'error')
+        return done()
+      }
 
       // Persist attachments only for a prompt that passed sender, pin,
       // verification, dedupe and command gates.
@@ -3130,10 +3491,12 @@ export async function createBridge(ctx, cfg, options = {}) {
         ? await saveInboundAttachments(cfg, message.attachments, message.messageId, log)
         : []
 
-      await enqueue(sessionID, async () => {
+      const runPrompt = async () => {
+        let promptAccepted = false
         const current = sessionStatus.get(sessionID)
         const wasBusy = inFlight.has(sessionID) || current === 'busy' || current === 'retry'
-        inFlight.add(sessionID)
+        const delivery = forcedDelivery || (wasBusy ? 'queue' : 'steer')
+        inFlight.set(sessionID, Number(inFlight.get(sessionID) || 0) + 1)
         const files = attachments.map((attachment) => ({
           uri: attachment.uri,
           name: attachment.filename,
@@ -3149,14 +3512,24 @@ export async function createBridge(ctx, cfg, options = {}) {
           inReplyTo: message.messageId,
           // Progressive and final mails share one subject and thread.
           subject: finalSubject,
+          promptId,
           userMessageID: promptId,
           sendProgress: cfg.remote.progress !== false,
           startedAt: Date.now(),
           lastSentAt: Date.now(),
+          // A busy steer joins an already-running stream; wait until OpenCode
+          // actually delivers it before routing new deltas here. A queue item
+          // always waits for delivery. An idle prompt accepts deltas at once.
+          acceptDeltas: delivery !== 'queue' && !(wasBusy && delivery === 'steer'),
+          awaitingDelivery: delivery === 'queue' || (wasBusy && delivery === 'steer'),
           text: '',
           sentLength: 0,
+          sentWorking: false,
+          activity: '',
+          lastActivityLabel: '',
+          timer: null,
         }
-        progress.set(sessionID, active)
+        registerProgress(active)
         try {
           // Only the email body is user input. Routing/sender metadata lives in
           // the structured `metadata` field so it can never be echoed back into
@@ -3166,7 +3539,7 @@ export async function createBridge(ctx, cfg, options = {}) {
             'session',
             'prompt',
             `session=${sessionID} promptId=${promptId} chars=${String(text || '').length} attachments=${files.length} `
-              + `busy=${wasBusy} delivery=${wasBusy ? 'queue' : 'steer'} preview="${responsePreview(text, 120)}"`,
+              + `busy=${wasBusy} delivery=${delivery} command=${command?.command || ''} preview="${responsePreview(text, 120)}"`,
           )
           assertNotStopping()
           const promptResult = await ctx.session.prompt({
@@ -3174,7 +3547,7 @@ export async function createBridge(ctx, cfg, options = {}) {
             id: promptId,
             text,
             ...(files.length ? { files } : {}),
-            delivery: wasBusy ? 'queue' : 'steer',
+            delivery,
             metadata: {
               source: 'autocrypt-email',
               from,
@@ -3188,27 +3561,57 @@ export async function createBridge(ctx, cfg, options = {}) {
           // Once accepted, a later failure must not cause a duplicate prompt.
           promptAccepted = true
           active.userMessageID = promptResult?.id || promptId
-          const queued = wasBusy || promptResult?.delivery === 'queue'
+          const acceptedDelivery = promptResult?.delivery || delivery
+          const queued = acceptedDelivery === 'queue'
+          const waitsForDelivery = queued || (wasBusy && acceptedDelivery === 'steer')
+          if (waitsForDelivery) {
+            const delivered = deliveredInboxes.has(active.promptId) || deliveredInboxes.has(active.userMessageID)
+            active.acceptDeltas = delivered
+            active.awaitingDelivery = !delivered
+            if (!delivered) active.text = ''
+          } else {
+            active.acceptDeltas = true
+            active.awaitingDelivery = false
+          }
           debug(
             'session',
             'prompt-accepted',
-            `session=${sessionID} userMessageID=${active.userMessageID} delivery=${promptResult?.delivery || ''} queued=${queued}`,
+            `session=${sessionID} userMessageID=${active.userMessageID} requested=${delivery} delivery=${promptResult?.delivery || ''} queued=${queued}`,
           )
           if (queued) {
-            await sendCommandReply(from, message, sessionID, `Session ${sessionID} is busy; your prompt was queued. You will receive one answer when it completes.`)
+            const acknowledgement = command?.command === 'queue'
+              ? `Instruction queued for session ${sessionID}. You will receive one answer when it completes.`
+              : `Session ${sessionID} is busy; your prompt was queued. You will receive one answer when it completes.`
+            await sendCommandReply(from, message, sessionID, acknowledgement)
+          } else if (command?.command === 'steer' && wasBusy) {
+            await sendCommandReply(
+              from,
+              message,
+              sessionID,
+              `Instruction steered into session ${sessionID}. It will be applied before the agent's next model call; you will receive one answer when the run finishes.`,
+            )
           }
           try {
             await ctx.session.wait({ sessionID })
             debug('session', 'wait-done', `session=${sessionID} userMessageID=${active.userMessageID}`)
             const messages = await ctx.session.context({ sessionID })
             const index = messages.findIndex((entry) => entry.id === active.userMessageID)
-            const assistantMessages = (index < 0 ? [] : messages.slice(index + 1))
+            let end = messages.length
+            if (index >= 0) {
+              for (let i = index + 1; i < messages.length; i += 1) {
+                if (messages[i]?.type === 'user') {
+                  end = i
+                  break
+                }
+              }
+            }
+            const assistantMessages = (index < 0 ? [] : messages.slice(index + 1, end))
               .filter((entry) => entry.type === 'assistant' && !entry.error)
             const replies = assistantMessages
               .flatMap((entry) => entry.content.filter((part) => part.type === 'text').map((part) => part.text))
               .join('\n\n')
               .trim()
-            const sentProgress = Boolean(active.sentLength)
+            const sentProgress = Boolean(active.sentWorking || active.sentLength)
             // Only the prefix actually mailed may be dropped. Later deltas that
             // arrived inside the throttle window are still unsent.
             const mailedText = active.text.slice(0, active.sentLength)
@@ -3243,15 +3646,37 @@ export async function createBridge(ctx, cfg, options = {}) {
               log(`No assistant text to send to ${from}`)
             }
           } finally {
-            progress.delete(sessionID)
+            unregisterProgress(active)
           }
+        } catch (error) {
+          debug('inbound', 'failed', `messageId=${message?.messageId || ''} promptAccepted=${promptAccepted} error=${error?.message || error}`)
+          if (message?.messageId && !promptAccepted) await unmarkSeen(message.messageId)
+          log(`Inbound mail failed: ${error.message}`)
+          // Malformed mail can never succeed on retry and would block the mailbox.
+          // A prompt that was already accepted must not be submitted twice either.
+          if (!message || promptAccepted) return true
+          await recordInboundFailure(message, error)
+          return false
         } finally {
-          inFlight.delete(sessionID)
-          pruneMap(sessionStatus)
-          sessionStatus.set(sessionID, 'idle')
-          await flushPendingWatch(sessionID, [from])
+          unregisterProgress(active)
+          const remainingCount = Math.max(0, Number(inFlight.get(sessionID) || 0) - 1)
+          if (remainingCount > 0) {
+            inFlight.set(sessionID, remainingCount)
+          } else {
+            inFlight.delete(sessionID)
+            pruneMap(sessionStatus)
+            sessionStatus.set(sessionID, 'idle')
+            await flushPendingWatch(sessionID, [from])
+          }
         }
-      })
+        return true
+      }
+      const promptTask = runPrompt()
+      if (awaitPrompt) {
+        const ok = await promptTask
+        return ok ? await done() : false
+      }
+      track(promptTask)
       return done()
     } catch (error) {
       debug('inbound', 'failed', `messageId=${message?.messageId || ''} promptAccepted=${promptAccepted} error=${error?.message || error}`)
@@ -3368,6 +3793,11 @@ export async function createBridge(ctx, cfg, options = {}) {
     for (const timer of questionReplyTimers.values()) clearTimeout(timer)
     questionReplyTimers.clear()
     pendingWatch.clear()
+    for (const list of progress.values()) {
+      for (const active of list) {
+        if (active?.timer) clearInterval(active.timer)
+      }
+    }
     progress.clear()
     void Promise.resolve(finalStatus).then(onStatus).catch((error) => log(`Status event failed: ${error.message}`))
     // Abort plus the retired guards stop new work immediately. Give any
@@ -3478,6 +3908,9 @@ export async function createBridge(ctx, cfg, options = {}) {
   // two paths can never pass seenBefore/markSeen or prompt the same mail twice.
   let mailboxChain = Promise.resolve()
   function handle(raw) {
+    // Live IMAP/rescan only waits until an inbound mail has been routed and its
+    // prompt accepted/scheduled, so remote controls remain responsive during a
+    // long running session. Tests use the exposed awaitPrompt path below.
     const next = mailboxChain.then(() => processIncoming(raw), () => processIncoming(raw))
     mailboxChain = next.catch(() => {})
     return next
@@ -3493,7 +3926,7 @@ export async function createBridge(ctx, cfg, options = {}) {
       await haltBridge()
     },
     // Exposed for tests and for local loopback checks against a real mail server.
-    process: handle,
+    process: (raw) => processIncoming(raw, { awaitPrompt: true }),
     processEvent: handleEvent,
     flushOutbox,
     confirmQuestionReply,

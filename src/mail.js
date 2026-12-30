@@ -7,8 +7,8 @@ import { ImapFlow } from 'imapflow'
 import { simpleParser } from 'mailparser'
 import nodemailer from 'nodemailer'
 import { decryptMessage, keyFingerprint, validatePeerKeyUpdate } from './crypto.js'
-import { parseAutocryptHeader } from './headers.js'
-import { extractArmored, headerValues, isEncrypted, parseDispositionNotification, parseRawHeaders, safeFilename, safeHeaderValue } from './mime.js'
+import { parseAutocryptHeaders, publicKeyToBase64 } from './headers.js'
+import { extractArmored, hasHeaderProtection, headerValues, isEncrypted, parseDispositionNotification, parseDispositionReport, parseRawHeaders, safeFilename, safeHeaderValue } from './mime.js'
 
 export const ALLOWED_ATTACHMENT_TYPES = new Set([
   'image/jpeg', 'image/png', 'image/gif', 'image/webp',
@@ -495,7 +495,7 @@ export async function parseIncoming(raw, cfg, identity, log, pinned = cfg.pinned
     throw new Error(`message from ${sender} does not match pinned contact ${pinned.contact}`)
   }
 
-  const outerAutocrypt = parseAutocryptHeader(rawHeaders.get('autocrypt'), sender)
+  const outerAutocrypt = parseAutocryptHeaders(headerValues(raw, 'autocrypt'), sender)
   let entity = raw
   let signatureVerified = false
   let verificationKeyB64 = pinned.keyB64 || ''
@@ -518,9 +518,19 @@ export async function parseIncoming(raw, cfg, identity, log, pinned = cfg.pinned
   // in the outer headers and name the sender or this bridge. Accept all forms
   // from the pinned contact, and always address the MDN back to that contact.
   const innerHeaders = parseRawHeaders(entity)
+  const protectedRoot = hasHeaderProtection(innerHeaders)
+  if (encrypted && protectedRoot && !String(innerHeaders.get('from') || '').trim()) {
+    throw new Error('protected message has no inner From header')
+  }
   // For encrypted mail only the signed inner entity may request a receipt;
   // outer headers are modifiable by anyone who can replay the ciphertext.
-  const receiptSources = encrypted ? [entity] : [raw, entity]
+  // Header Protection also clears any outer receipt request when hp is present.
+  const receiptSources = encrypted || protectedRoot ? [entity] : [raw, entity]
+  // Delta Chat §16.1: the protected Chat-Disposition-Notification-To header's
+  // presence is the request signal and any value is accepted.
+  const chatReceiptRequested = receiptSources.some((source) => (
+    headerValues(source, 'chat-disposition-notification-to').length > 0
+  ))
   const receiptAddresses = receiptSources.flatMap((source) => [
     ...headerValues(source, 'chat-disposition-notification-to'),
     ...headerValues(source, 'disposition-notification-to'),
@@ -529,15 +539,47 @@ export async function parseIncoming(raw, cfg, identity, log, pinned = cfg.pinned
     return String(match?.[1] || match?.[2] || '').trim().toLowerCase()
   })).filter(Boolean)
   const receiptTargets = [cfg.address, sender].filter(Boolean).map((value) => String(value).toLowerCase())
-  const wantsReceipt = receiptAddresses.some((address) => receiptTargets.includes(address))
+  const wantsReceipt = chatReceiptRequested
+    || receiptAddresses.some((address) => receiptTargets.includes(address))
   const receiptTarget = receiptAddresses.find((address) => address === sender) || sender
   const receipt = parseDispositionNotification(entity)
 
   const parsed = await simpleParser(entity, { skipHtmlToText: true, skipTextToHtml: true })
-  const innerAutocrypt = parseAutocryptHeader(
-    innerHeaders.get('autocrypt'),
-    parsed.from?.value?.[0]?.address?.toLowerCase() || sender,
+  const subject = safeHeaderValue(parsed.subject || '', 1000)
+  const report = parseDispositionReport(entity)
+  const keyupdate = Boolean(
+    report
+    && String(report.disposition || '').trim().toLowerCase() === 'automatic-action/mdn-sent-automatically; processed'
+    && !String(report.originalMessageID || '').trim()
+    && !String(report.additionalMessageIDs || '').trim()
+    && subject.trim().toLowerCase() === 'keyupdate'
   )
+  const innerFrom = parsed.from?.value?.[0]?.address?.toLowerCase() || sender
+  let innerAutocrypt = parseAutocryptHeaders(headerValues(entity, 'autocrypt'), innerFrom)
+  // Delta Chat keyupdate reports may attach the sender key as application/pgp-keys.
+  if (!innerAutocrypt && keyupdate) {
+    const attachment = (parsed.attachments || []).find((entry) => (
+      /application\/(?:pgp-keys|x-pgp-keys)/i.test(String(entry.contentType || ''))
+      || /\.(?:asc|key)$/i.test(String(entry.filename || ''))
+    ))
+    if (attachment?.content) {
+      try {
+        const bytes = Buffer.from(attachment.content)
+        const text = bytes.toString('utf8').trim()
+        let keydata = ''
+        if (text.includes('-----BEGIN PGP PUBLIC KEY BLOCK-----')) {
+          keydata = publicKeyToBase64(text)
+        } else if (/^[A-Za-z0-9+/\s]+={0,2}$/.test(text) && text.length > 64) {
+          keydata = text.replace(/\s+/g, '')
+        } else {
+          keydata = bytes.toString('base64')
+        }
+        if (keydata) innerAutocrypt = { addr: innerFrom, keydata, preferEncrypt: false }
+      } catch {
+        innerAutocrypt = undefined
+      }
+    }
+  }
   // An outer Autocrypt header is not authenticated. For encrypted mail the
   // signed inner header wins when present, and conflicting keys are rejected.
   if (encrypted && innerAutocrypt && outerAutocrypt && innerAutocrypt.keydata !== outerAutocrypt.keydata) {
@@ -566,8 +608,14 @@ export async function parseIncoming(raw, cfg, identity, log, pinned = cfg.pinned
     if (!(await fingerprintMatches(candidateKey, pinned.fingerprint))) {
       throw new Error(`Autocrypt key fingerprint does not match pinned fingerprint ${pinned.fingerprint}`)
     }
+    // Same-fingerprint refreshed keydata is accepted only when the primary
+    // key/subkey bindings validate; different fingerprints were rejected above.
     if (pinned.keyB64 && autocryptKey && autocryptKey !== pinned.keyB64) {
-      throw new Error('Autocrypt key does not match the configured pinned contact key')
+      try {
+        await validatePeerKeyUpdate(autocryptKey, pinned.fingerprint)
+      } catch (error) {
+        throw new Error(`Autocrypt key changed from the already pinned contact key: ${error.message}`)
+      }
     }
     if (knownKeyB64 && autocryptKey && autocryptKey !== knownKeyB64) {
       try {
@@ -605,17 +653,15 @@ export async function parseIncoming(raw, cfg, identity, log, pinned = cfg.pinned
     ? plannedAttachments
     : await saveInboundAttachments(cfg, plannedAttachments, messageId, log)
   const secureJoin = secureJoinFrom(rawHeaders, innerHeaders, !encrypted)
-  const gossip = [
-    ...headerValues(raw, 'autocrypt-gossip'),
-    ...headerValues(entity, 'autocrypt-gossip'),
-  ]
+  // Gossip is trusted only from the signed, encrypted inner entity.
+  const gossip = encrypted && signatureVerified ? headerValues(entity, 'autocrypt-gossip') : []
   return {
     from,
     fromName: safeDisplayName(parsed.from?.value?.[0]?.name),
     messageId,
     inReplyTo: cleanInboundId(encrypted ? parsed.inReplyTo : (parsed.inReplyTo || rawHeaders.get('in-reply-to'))),
     references,
-    subject: safeHeaderValue(parsed.subject || '', 1000),
+    subject,
     text: parsed.text || '',
     html: typeof parsed.html === 'string' ? parsed.html : '',
     attachments,
@@ -627,5 +673,6 @@ export async function parseIncoming(raw, cfg, identity, log, pinned = cfg.pinned
     wantsReceipt,
     receiptTarget,
     mdn: receipt,
+    keyupdate,
   }
 }

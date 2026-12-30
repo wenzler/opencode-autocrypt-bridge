@@ -15,6 +15,7 @@ import { decryptMessage, keyFingerprint } from '../src/crypto.js'
 import { armorToBase64, autocryptHeader } from '../src/headers.js'
 import { extractArmored, parseRawHeaders } from '../src/mime.js'
 import { parseSessionCommand } from '../src/session.js'
+import { allInnerHeaders, innerHeaders } from './helpers.js'
 
 async function keyPair(email) {
   const pair = await openpgp.generateKey({
@@ -259,7 +260,8 @@ test('low-risk permission decisions are answered through ctx.permission.reply', 
     },
   })
   const code = decisionCode('perm-low')
-  assert.ok(h.sent.some((entry) => entry.raw.includes(`X-OpenCode-Decision: ${code}`)))
+  const permissionHeaders = await allInnerHeaders(h.sent, bridge.getIdentity())
+  assert.ok(permissionHeaders.some((entry) => entry.get('x-opencode-decision') === code))
   await bridge.process(contactReply(contact, {
     messageId: '<decision-reply@example.net>',
     text: `!approve ${code} once`,
@@ -288,7 +290,8 @@ test('high-risk permission approval stays blocked unless explicitly enabled', as
     },
   })
   const code = decisionCode('perm-high')
-  const noticeIndex = h.sent.findIndex((entry) => entry.raw.includes(`X-OpenCode-Decision: ${code}`))
+  const highHeaders = await allInnerHeaders(h.sent, bridge.getIdentity())
+  const noticeIndex = highHeaders.findIndex((entry) => entry.get('x-opencode-decision') === code)
   assert.ok(noticeIndex >= 0)
   const texts = await sentTexts(h.sent, bridge.getIdentity())
   assert.match(texts[noticeIndex], /HIGH RISK/)
@@ -331,7 +334,8 @@ test('multiple-choice answers are forwarded to the GUI form responder', async ()
     },
   })
   const code = decisionCode('frm-1')
-  assert.ok(h.sent.some((entry) => entry.raw.includes(`X-OpenCode-Question: ${code}`)))
+  const questionHeaders = await allInnerHeaders(h.sent, bridge.getIdentity())
+  assert.ok(questionHeaders.some((entry) => entry.get('x-opencode-question') === code))
   await bridge.process(contactReply(contact, {
     messageId: '<question-reply@example.net>',
     text: `!answer ${code} 2`,
@@ -342,7 +346,7 @@ test('multiple-choice answers are forwarded to the GUI form responder', async ()
     answer: [{ key: 'q0', value: 'html' }],
   }])
   await bridge.confirmQuestionReply({ formID: 'frm-1', ok: true })
-  assert.ok(h.sent.some((entry) => entry.raw.includes('X-OpenCode-Command: question-answered')))
+  assert.ok((await allInnerHeaders(h.sent, bridge.getIdentity())).some((entry) => entry.get('x-opencode-command') === 'question-answered'))
 })
 
 test('multiple-choice answers are completed directly through the server form API', async () => {
@@ -382,13 +386,13 @@ test('multiple-choice answers are completed directly through the server form API
     formID: 'frm-direct',
     answer: { q0: 'html' },
   }])
-  let headers = h.sent.map((entry) => parseRawHeaders(entry.raw))
+  let headers = await allInnerHeaders(h.sent, bridge.getIdentity())
   assert.equal(headers.filter((entry) => entry.get('x-opencode-command') === 'question-answered').length, 1)
   assert.equal(headers.filter((entry) => entry.get('x-opencode-command') === 'error').length, 0)
 
   // A late form.replied event for the same submitted answer must not mail twice.
   await bridge.processEvent({ type: 'form.replied', data: { id: form.id } })
-  headers = h.sent.map((entry) => parseRawHeaders(entry.raw))
+  headers = await allInnerHeaders(h.sent, bridge.getIdentity())
   assert.equal(headers.filter((entry) => entry.get('x-opencode-command') === 'question-answered').length, 1)
   const persisted = await h.ctx.storage.get('autocrypt.state')
   assert.equal(persisted.questions[form.id].completionNotified, true)
@@ -427,7 +431,7 @@ test('an unconfirmed GUI question answer times out, asks for retry, and accepts 
   assert.equal(answers.length, 1)
   await new Promise((resolve) => setTimeout(resolve, 150))
 
-  let headers = h.sent.map((entry) => parseRawHeaders(entry.raw))
+  let headers = await allInnerHeaders(h.sent, bridge.getIdentity())
   assert.equal(headers.filter((entry) => entry.get('x-opencode-command') === 'error').length, 1)
   let texts = await sentTexts(h.sent, bridge.getIdentity())
   assert.ok(texts.some((text) => /did not confirm answer/.test(text) && /Retry with: !answer/.test(text)))
@@ -440,7 +444,7 @@ test('an unconfirmed GUI question answer times out, asks for retry, and accepts 
   }))
   assert.equal(answers.length, 2)
   await bridge.confirmQuestionReply({ formID: form.id, ok: true })
-  headers = h.sent.map((entry) => parseRawHeaders(entry.raw))
+  headers = await allInnerHeaders(h.sent, bridge.getIdentity())
   assert.equal(headers.filter((entry) => entry.get('x-opencode-command') === 'error').length, 1)
   assert.equal(headers.filter((entry) => entry.get('x-opencode-command') === 'question-answered').length, 1)
   persisted = await h.ctx.storage.get('autocrypt.state')
@@ -488,7 +492,7 @@ test('question health exposes open and stalled answers and clears after cancella
   assert.equal(status.openQuestions, 0)
   assert.equal(status.stalledAnswers, 0)
   assert.match(status.lastQuestionWarning, /cancelled before the email answer could be applied/)
-  const headers = h.sent.map((entry) => parseRawHeaders(entry.raw))
+  const headers = await allInnerHeaders(h.sent, bridge.getIdentity())
   assert.equal(headers.filter((entry) => entry.get('x-opencode-command') === 'error').length, 1)
 })
 
@@ -528,7 +532,7 @@ test('a timeout probes the form state and confirms a completed form instead of f
   }))
   assert.equal(answers.length, 1)
   await new Promise((resolve) => setTimeout(resolve, 70))
-  const headers = h.sent.map((entry) => parseRawHeaders(entry.raw))
+  const headers = await allInnerHeaders(h.sent, bridge.getIdentity())
   assert.equal(headers.filter((entry) => entry.get('x-opencode-command') === 'error').length, 0)
   assert.equal(headers.filter((entry) => entry.get('x-opencode-command') === 'question-answered').length, 1)
   const status = await bridge.getStatus()
@@ -572,7 +576,7 @@ test('a failed direct form reply reports health and can be retried once', async 
   assert.equal(status.openQuestions, 1)
   assert.equal(status.stalledAnswers, 0)
   assert.match(status.lastQuestionWarning, /form API unavailable/)
-  let headers = h.sent.map((entry) => parseRawHeaders(entry.raw))
+  let headers = await allInnerHeaders(h.sent, bridge.getIdentity())
   assert.equal(headers.filter((entry) => entry.get('x-opencode-command') === 'error').length, 1)
 
   fail = false
@@ -581,7 +585,7 @@ test('a failed direct form reply reports health and can be retried once', async 
     text: `!answer ${code} 2`,
   }))
   assert.equal(replies.length, 2)
-  headers = h.sent.map((entry) => parseRawHeaders(entry.raw))
+  headers = await allInnerHeaders(h.sent, bridge.getIdentity())
   assert.equal(headers.filter((entry) => entry.get('x-opencode-command') === 'error').length, 1)
   assert.equal(headers.filter((entry) => entry.get('x-opencode-command') === 'question-answered').length, 1)
   status = await bridge.getStatus()
@@ -609,7 +613,7 @@ test('watch subscriptions email completion notices and !peek reads session conte
     type: 'session.execution.succeeded',
     data: { sessionID: 'session-1' },
   })
-  assert.ok(h.sent.some((entry) => entry.raw.includes('X-OpenCode-Notice: success')))
+  assert.ok((await allInnerHeaders(h.sent, bridge.getIdentity())).some((entry) => entry.get('x-opencode-notice') === 'success'))
   const watchTexts = await sentTexts(h.sent, bridge.getIdentity())
   assert.ok(watchTexts.some((text) => text.includes('The report is ready')), 'watch mail carries the result')
   await bridge.process(contactReply(contact, {
@@ -659,10 +663,10 @@ test('a completion event during a run is not mailed early or twice', async () =>
   release()
   await pending
   assert.equal(h.sent.length, before + 1, 'the in-flight prompt gets only its terminal answer')
-  assert.ok(!h.sent.some((entry) => entry.raw.includes('X-OpenCode-Notice: success')))
+  assert.ok(!(await allInnerHeaders(h.sent, bridge.getIdentity())).some((entry) => entry.get('x-opencode-notice') === 'success'))
 
   await bridge.processEvent(completion)
-  assert.ok(h.sent.some((entry) => entry.raw.includes('X-OpenCode-Notice: success')))
+  assert.ok((await allInnerHeaders(h.sent, bridge.getIdentity())).some((entry) => entry.get('x-opencode-notice') === 'success'))
   const texts = await sentTexts(h.sent, bridge.getIdentity())
   assert.ok(texts.some((text) => text.includes('The deferred report is ready')))
 })
@@ -722,7 +726,8 @@ test('disabled bridge blocks event mail and !use with a prompt re-enables it', a
   assert.equal(h.sent.length, before, 'disabled bridge sends no event mail')
 
   await bridge.process(contactMail(contact, { messageId: '<watch-disabled@example.net>', text: '!watch' }))
-  assert.ok(!h.sent.some((entry) => entry.raw.includes('Watching session')))
+  const disabledWatchTexts = await sentTexts(h.sent, bridge.getIdentity())
+  assert.ok(!disabledWatchTexts.some((text) => text.includes('Watching session')))
 
   await bridge.process(contactMail(contact, {
     messageId: '<use-inline@example.net>',
@@ -744,6 +749,7 @@ test('the encrypted welcome mail is sent once after establishment', async () => 
     messageId: '<after-welcome@example.net>',
     text: 'continue',
   }))
-  const helpMails = h.sent.filter((entry) => entry.raw.includes('X-OpenCode-Command: help'))
+  const sentHeaders = await allInnerHeaders(h.sent, bridge.getIdentity())
+  const helpMails = sentHeaders.filter((entry) => entry.get('x-opencode-command') === 'help')
   assert.equal(helpMails.length, 1)
 })
