@@ -162,6 +162,14 @@ function contactMail(contact, {
   ].join('\r\n'))
 }
 
+async function waitUntil(check, timeoutMs = 3000) {
+  const started = Date.now()
+  while (!check()) {
+    if (Date.now() - started > timeoutMs) throw new Error('condition timed out')
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+}
+
 async function decryptEntry(entry) {
   const armored = extractArmored(entry.raw)
   assert.ok(armored, 'mail is PGP/MIME encrypted')
@@ -341,12 +349,12 @@ test('session self-test routes a probe through a session and mails the terminal 
     assert.match(probeDecrypted.headers.get('subject'), /\[session:session-1\]/)
 
     assert.equal(await bridge.process(probe.raw), true)
+    await waitUntil(() => h.sent.length === 2)
     assert.equal(h.prompts.length, 1)
     assert.equal(h.prompts[0].sessionID, 'session-1')
     assert.equal(h.prompts[0].text, 'debug session pipeline')
     assert.equal(h.prompts[0].metadata.source, 'autocrypt-debug-selftest')
     assert.equal(h.prompts[0].metadata.from, 'bot@example.org')
-    assert.equal(h.sent.length, 2)
 
     const resultMail = h.sent[1]
     assert.equal(resultMail.to, 'bot@example.org')
@@ -366,9 +374,88 @@ test('session self-test routes a probe through a session and mails the terminal 
     assert.ok(events.some((entry) => entry.area === 'selftest' && entry.event === 'session-prompt'))
     assert.ok(events.some((entry) => entry.area === 'selftest' && entry.event === 'session-reply'))
     assert.ok(events.some((entry) => entry.area === 'selftest' && entry.event === 'complete'))
+    assert.equal(
+      h.values.get('autocrypt.state').sessionContacts['session-1'],
+      'contact@example.net',
+      'self-recipient self-test mail must not overwrite the session contact',
+    )
   } finally {
     await bridge.stop()
   }
+})
+
+test('session self-test is non-blocking, waits for queued delivery and sends no early progress', async () => {
+  const h = harness({ debugMode: true })
+  h.setAssistantText('session-1', 'Queued self-test answer.')
+  let releaseWait
+  const waits = []
+  h.ctx.session.wait = async () => {
+    waits.push(Date.now())
+    await new Promise((resolve) => { releaseWait = resolve })
+  }
+  const prompt = h.ctx.session.prompt.bind(h.ctx.session)
+  h.ctx.session.prompt = async (input) => {
+    const result = await prompt(input)
+    return {
+      ...result,
+      delivery: input.metadata?.source === 'autocrypt-debug-selftest' ? 'queue' : input.delivery,
+    }
+  }
+  const bridge = await startBridge(h)
+  try {
+    await bridge.runSelfTest({ mode: 'session', sessionID: 'session-1', text: 'queued selftest' })
+    const probe = h.sent[0]
+    assert.equal(await bridge.process(probe.raw), true, 'probe handling returns without awaiting the session run')
+    await waitUntil(() => h.prompts.length === 1 && waits.length === 1)
+    assert.equal(bridge.getDebugLog().selfTest.state, 'session-running')
+
+    await bridge.processEvent({
+      type: 'session.text.delta',
+      data: { sessionID: 'session-1', assistantMessageID: 'assistant-selftest', delta: 'Early ' },
+    })
+    await bridge.processEvent({ type: 'session.reasoning.delta', data: { sessionID: 'session-1' } })
+    assert.equal(h.sent.length, 1, 'queued self-test emits no progress before delivery')
+
+    await bridge.processEvent({
+      type: 'session.inbox.delivered',
+      data: { sessionID: 'session-1', inboxID: h.prompts[0].id },
+    })
+    await bridge.processEvent({
+      type: 'session.text.delta',
+      data: { sessionID: 'session-1', assistantMessageID: 'assistant-selftest', delta: 'Delivered ' },
+    })
+    await waitUntil(() => h.sent.length === 2)
+    const progress = await decryptEntry(h.sent[1])
+    assert.match(String(progress.parsed.text), /Delivered/)
+    assert.doesNotMatch(String(progress.parsed.text), /Early/)
+
+    releaseWait()
+    await waitUntil(() => h.sent.length === 3)
+    const resultMail = h.sent[2]
+    assert.equal(resultMail.to, 'bot@example.org')
+    assert.equal(
+      h.values.get('autocrypt.state').sessionContacts['session-1'],
+      'contact@example.net',
+      'self-test progress and result mail must not overwrite the session contact',
+    )
+    assert.equal(await bridge.process(resultMail.raw), true)
+    assert.equal(bridge.getDebugLog().selfTest.state, 'complete')
+  } finally {
+    await bridge.stop()
+  }
+})
+
+test('stopping the bridge aborts a pending session self-test wait', async () => {
+  const h = harness({ debugMode: true })
+  h.ctx.session.wait = () => new Promise(() => {})
+  const bridge = await startBridge(h)
+  await bridge.runSelfTest({ mode: 'session', sessionID: 'session-1', text: 'stop selftest' })
+  assert.equal(await bridge.process(h.sent[0].raw), true)
+  await waitUntil(() => h.prompts.length === 1)
+  await bridge.stop()
+  const selfTest = bridge.getDebugLog().selfTest
+  assert.equal(selfTest.state, 'failed')
+  assert.match(selfTest.lastError, /stopping/i)
 })
 
 test('ordinary mail from the bridge address stays rejected and spoofed probe IDs are not accepted', async () => {

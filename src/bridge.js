@@ -589,7 +589,9 @@ export async function createBridge(ctx, cfg, options = {}) {
     const id = normalizeMessageId(messageId)
     state.data.threads[id] = sessionID
     state.data.threads[messageId] = sessionID
-    if (contact) state.data.sessionContacts[sessionID] = contact
+    // Only the pinned contact may own a session mapping. Loopback self-test
+    // mail is addressed to the bridge itself and must not corrupt it.
+    if (contact && allowed(contact)) state.data.sessionContacts[sessionID] = contact
     const keys = Object.keys(state.data.threads)
     if (keys.length > 10_000) {
       for (const key of keys.slice(0, keys.length - 10_000)) delete state.data.threads[key]
@@ -718,6 +720,7 @@ export async function createBridge(ctx, cfg, options = {}) {
     if (cfg.pinned.contact) {
       state.data.sessions[cfg.pinned.contact] = resolved
       state.data.sessionContacts[resolved] = cfg.pinned.contact
+      await refreshWatchBinding(cfg.pinned.contact, resolved)
     }
     await state.save()
     // An active switch must be visible to the pinned contact. A new thread with
@@ -749,7 +752,10 @@ export async function createBridge(ctx, cfg, options = {}) {
     const session = await ctx.session.create({ title: args.title, location: { directory: args.directory } })
     await assignSessionAliases([String(session.id || '')])
     if (cfg.pinned.contact) {
-      if (bindDefault) state.data.sessions[cfg.pinned.contact] = session.id
+      if (bindDefault) {
+        state.data.sessions[cfg.pinned.contact] = session.id
+        await refreshWatchBinding(cfg.pinned.contact, session.id)
+      }
       state.data.sessionContacts[session.id] = cfg.pinned.contact
     }
     await state.save()
@@ -992,6 +998,18 @@ export async function createBridge(ctx, cfg, options = {}) {
         .filter((entry) => entry?.type === 'assistant' && !entry.error)
         .map((entry) => entry.id))
     } catch {}
+  }
+
+  /** Keep an existing watch pointed at the session the contact switched to. */
+  async function refreshWatchBinding(contact, sessionID) {
+    if (!contact || !sessionID) return false
+    const watch = state.data.watches[contact]
+    if (!watch || watch.sessionID === sessionID) return false
+    // The old thread belongs to the previous session; start fresh from the
+    // new session's existing history instead of replaying old output.
+    state.data.watches[contact] = { sessionID, at: Date.now() }
+    await baselineWatch(sessionID)
+    return true
   }
 
   async function handlePermissionAsked(data = {}) {
@@ -1837,7 +1855,9 @@ export async function createBridge(ctx, cfg, options = {}) {
           debug('outbound', 'retry-sent', `to=${entry.to} messageId=${entry.messageId} attempts=${entry.attempts || 0}`)
           try {
             await rememberSent(entry.messageId, entry.to, entry.sessionID, entry.subject)
-            if (entry.sessionID) await rememberThread(entry.messageId, entry.sessionID, entry.to)
+            if (entry.sessionID && entry.to !== cfg.address) {
+              await rememberThread(entry.messageId, entry.sessionID, entry.to)
+            }
           } catch (error) {
             log(`Could not record retried reply to ${entry.to}: ${error.message}`)
           }
@@ -1999,7 +2019,9 @@ export async function createBridge(ctx, cfg, options = {}) {
     }
     if (!queued) {
       await rememberSent(messageId, to, sessionID, finalSubject)
-      if (sessionID) await rememberThread(messageId, sessionID, to)
+      // Self-recipient mail is only used by loopback self-tests. Never let it
+      // add a thread or overwrite the pinned contact's session mapping.
+      if (sessionID && !selfRecipient) await rememberThread(messageId, sessionID, to)
     }
     debug(
       'outbound',
@@ -2570,8 +2592,9 @@ export async function createBridge(ctx, cfg, options = {}) {
         // becomes the new default session, so later replies stay enabled.
         state.data.sessions[from] = match.id
         state.data.sessionContacts[match.id] = from
-        await state.save()
       }
+      const watchChanged = await refreshWatchBinding(from, match.id)
+      if (wasDisabled || watchChanged) await state.save()
       await rememberThread(message.messageId, match.id, from)
       return { sessionID: match.id, reason: 'use', note: `Using session ${match.id} (${match.title})` }
     }
@@ -3058,10 +3081,27 @@ export async function createBridge(ctx, cfg, options = {}) {
     debug('selftest', 'echo-reply', `id=${probe.id.slice(0, 8)} messageId=${probe.replyMessageId} queued=${Boolean(result?.queued)}`)
   }
 
+  /** Abort a session wait as soon as the bridge stops. */
+  function waitForSession(sessionID) {
+    return new Promise((resolve, reject) => {
+      if (controller.signal.aborted) {
+        reject(new Error('Bridge is stopping'))
+        return
+      }
+      const onAbort = () => reject(new Error('Bridge is stopping'))
+      controller.signal.addEventListener('abort', onAbort, { once: true })
+      Promise.resolve()
+        .then(() => ctx.session.wait({ sessionID }))
+        .then(resolve, reject)
+        .finally(() => controller.signal.removeEventListener('abort', onAbort))
+    })
+  }
+
   async function runSessionSelfTest(message) {
     const probe = activeSelfTest
     const sessionID = probe.sessionID
     if (!sessionID) throw new Error('No session for the session self-test')
+    assertNotStopping()
     probe.state = 'session-running'
     probe.updatedAt = Date.now()
     const text = probe.text || String(message.text || '')
@@ -3081,8 +3121,8 @@ export async function createBridge(ctx, cfg, options = {}) {
         sendProgress: cfg.remote.progress !== false,
         startedAt: Date.now(),
         lastSentAt: Date.now(),
-        acceptDeltas: true,
-        awaitingDelivery: false,
+        acceptDeltas: !wasBusy,
+        awaitingDelivery: wasBusy,
         text: '',
         sentLength: 0,
         sentWorking: false,
@@ -3110,8 +3150,20 @@ export async function createBridge(ctx, cfg, options = {}) {
           },
         })
         active.userMessageID = promptResult?.id || promptId
-        debug('selftest', 'session-accepted', `id=${probe.id.slice(0, 8)} userMessageID=${active.userMessageID} delivery=${promptResult?.delivery || ''} queued=${wasBusy || promptResult?.delivery === 'queue'}`)
-        await ctx.session.wait({ sessionID })
+        const acceptedDelivery = promptResult?.delivery || (wasBusy ? 'queue' : 'steer')
+        const queued = acceptedDelivery === 'queue'
+        const waitsForDelivery = queued || (wasBusy && acceptedDelivery === 'steer')
+        if (waitsForDelivery) {
+          const delivered = deliveredInboxes.has(active.promptId) || deliveredInboxes.has(active.userMessageID)
+          active.acceptDeltas = delivered
+          active.awaitingDelivery = !delivered
+          if (!delivered) active.text = ''
+        } else {
+          active.acceptDeltas = true
+          active.awaitingDelivery = false
+        }
+        debug('selftest', 'session-accepted', `id=${probe.id.slice(0, 8)} userMessageID=${active.userMessageID} delivery=${acceptedDelivery} queued=${queued}`)
+        await waitForSession(sessionID)
         debug('selftest', 'session-wait-done', `id=${probe.id.slice(0, 8)} session=${sessionID}`)
         const messages = await ctx.session.context({ sessionID })
         const index = messages.findIndex((entry) => entry.id === active.userMessageID)
@@ -3266,14 +3318,24 @@ export async function createBridge(ctx, cfg, options = {}) {
       activeSelfTest.inboundMessageId = message.messageId
       activeSelfTest.updatedAt = activeSelfTest.inboundAt
       debug('selftest', 'probe-received', `id=${probeId.slice(0, 8)} mode=${activeSelfTest.mode} encrypted=${message.encrypted} signed=${message.signatureVerified} subject="${responsePreview(message.subject, 120)}" text="${responsePreview(message.text, 120)}"`)
-      try {
-        if (activeSelfTest.mode === 'echo') await runEchoSelfTest(message)
-        else await runSessionSelfTest(message)
-      } catch (error) {
-        activeSelfTest.state = 'failed'
-        activeSelfTest.lastError = String(error?.message || error).slice(0, 500)
-        activeSelfTest.updatedAt = Date.now()
-        debug('selftest', 'failed', `id=${probeId.slice(0, 8)} ${activeSelfTest.lastError}`)
+      const probe = activeSelfTest
+      const fail = (error) => {
+        if (!probe || probe !== activeSelfTest) return
+        probe.state = 'failed'
+        probe.lastError = String(error?.message || error).slice(0, 500)
+        probe.updatedAt = Date.now()
+        debug('selftest', 'failed', `id=${probeId.slice(0, 8)} ${probe.lastError}`)
+      }
+      if (probe.mode === 'echo') {
+        try {
+          await runEchoSelfTest(message)
+        } catch (error) {
+          fail(error)
+        }
+      } else {
+        // A session run can take minutes; never block the IMAP loop on it.
+        const task = runSessionSelfTest(message).catch((error) => fail(error))
+        track(task)
       }
       return true
     }

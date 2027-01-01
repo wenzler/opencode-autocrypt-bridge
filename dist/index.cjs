@@ -136663,6 +136663,7 @@ var ALLOWED_ATTACHMENT_TYPES = /* @__PURE__ */ new Set([
   "application/pdf"
 ]);
 var MAX_INBOUND_ATTACHMENTS = 20;
+var MAX_RFC822_WRAPPER_DEPTH = 3;
 function sleep3(ms, signal) {
   return new Promise((resolve5) => {
     if (signal.aborted) return resolve5();
@@ -136680,6 +136681,25 @@ function fromAddress(raw) {
   if (!value3) return void 0;
   const match9 = /<([^<>\s@]+@[^<>\s>]+)>/.exec(value3) || /([^\s<>,;@]+@[^\s<>,;]+)/.exec(value3);
   return match9 ? match9[1].toLowerCase() : void 0;
+}
+async function unwrapSingleRfc822(raw) {
+  const headers = parseRawHeaders(raw);
+  const contentType = String(headers.get("content-type") || "").toLowerCase();
+  if (!/^multipart\/mixed(?:\s*;|$)/.test(contentType)) return null;
+  let parsed;
+  try {
+    parsed = await simple_parser_default(raw, { skipHtmlToText: true, skipTextToHtml: true });
+  } catch {
+    return null;
+  }
+  const attachments = parsed.attachments || [];
+  if (attachments.length !== 1) return null;
+  const attachment = attachments[0];
+  const partType = String(attachment.contentType || "").split(";")[0].trim().toLowerCase();
+  if (partType !== "message/rfc822") return null;
+  const content = attachment.content;
+  const inner = Buffer.isBuffer(content) ? content : content instanceof Uint8Array ? Buffer.from(content) : null;
+  return inner?.length ? inner : null;
 }
 function cleanInboundId(value3) {
   const id2 = safeHeaderValue(value3, 512).replace(/[<>]/g, "");
@@ -137097,6 +137117,20 @@ async function parseIncoming(raw, cfg, identity2, log2, pinned = cfg.pinned || {
     throw new Error(`message from ${sender} does not match pinned contact ${pinned.contact}`);
   }
   const outerAutocrypt = parseAutocryptHeaders(headerValues(raw, "autocrypt"), sender);
+  if (!encrypted && pinned.contact && sender === pinned.contact && !outerAutocrypt) {
+    const wrapped = await unwrapSingleRfc822(raw);
+    if (wrapped) {
+      const depth = Number(options2.wrapDepth) || 0;
+      if (depth >= MAX_RFC822_WRAPPER_DEPTH) {
+        throw new Error("message/rfc822 wrapper nesting is too deep");
+      }
+      log2(`Unwrapping nested message/rfc822 from ${sender}`);
+      return parseIncoming(wrapped, cfg, identity2, log2, pinned, knownKeyB64, {
+        ...options2,
+        wrapDepth: depth + 1
+      });
+    }
+  }
   let entity = raw;
   let signatureVerified = false;
   let verificationKeyB64 = pinned.keyB64 || "";
@@ -137802,7 +137836,7 @@ async function createBridge(ctx, cfg, options2 = {}) {
     const id2 = normalizeMessageId(messageId);
     state.data.threads[id2] = sessionID;
     state.data.threads[messageId] = sessionID;
-    if (contact) state.data.sessionContacts[sessionID] = contact;
+    if (contact && allowed(contact)) state.data.sessionContacts[sessionID] = contact;
     const keys4 = Object.keys(state.data.threads);
     if (keys4.length > 1e4) {
       for (const key5 of keys4.slice(0, keys4.length - 1e4)) delete state.data.threads[key5];
@@ -137913,6 +137947,7 @@ async function createBridge(ctx, cfg, options2 = {}) {
     if (cfg.pinned.contact) {
       state.data.sessions[cfg.pinned.contact] = resolved;
       state.data.sessionContacts[resolved] = cfg.pinned.contact;
+      await refreshWatchBinding(cfg.pinned.contact, resolved);
     }
     await state.save();
     if (cfg.pinned.contact && allowed(cfg.pinned.contact)) {
@@ -137941,7 +137976,10 @@ async function createBridge(ctx, cfg, options2 = {}) {
     const session = await ctx.session.create({ title: args2.title, location: { directory: args2.directory } });
     await assignSessionAliases([String(session.id || "")]);
     if (cfg.pinned.contact) {
-      if (bindDefault) state.data.sessions[cfg.pinned.contact] = session.id;
+      if (bindDefault) {
+        state.data.sessions[cfg.pinned.contact] = session.id;
+        await refreshWatchBinding(cfg.pinned.contact, session.id);
+      }
       state.data.sessionContacts[session.id] = cfg.pinned.contact;
     }
     await state.save();
@@ -138151,6 +138189,14 @@ async function createBridge(ctx, cfg, options2 = {}) {
       markWatchResult(sessionID, messages.filter((entry) => entry?.type === "assistant" && !entry.error).map((entry) => entry.id));
     } catch {
     }
+  }
+  async function refreshWatchBinding(contact, sessionID) {
+    if (!contact || !sessionID) return false;
+    const watch = state.data.watches[contact];
+    if (!watch || watch.sessionID === sessionID) return false;
+    state.data.watches[contact] = { sessionID, at: Date.now() };
+    await baselineWatch(sessionID);
+    return true;
   }
   async function handlePermissionAsked(data = {}) {
     if (emailDisabled()) return;
@@ -138935,7 +138981,9 @@ ${progressText}`,
           debug("outbound", "retry-sent", `to=${entry.to} messageId=${entry.messageId} attempts=${entry.attempts || 0}`);
           try {
             await rememberSent(entry.messageId, entry.to, entry.sessionID, entry.subject);
-            if (entry.sessionID) await rememberThread(entry.messageId, entry.sessionID, entry.to);
+            if (entry.sessionID && entry.to !== cfg.address) {
+              await rememberThread(entry.messageId, entry.sessionID, entry.to);
+            }
           } catch (error3) {
             log2(`Could not record retried reply to ${entry.to}: ${error3.message}`);
           }
@@ -139090,7 +139138,7 @@ ${progressText}`,
     }
     if (!queued) {
       await rememberSent(messageId, to, sessionID, finalSubject);
-      if (sessionID) await rememberThread(messageId, sessionID, to);
+      if (sessionID && !selfRecipient) await rememberThread(messageId, sessionID, to);
     }
     debug(
       "outbound",
@@ -139612,8 +139660,9 @@ ${progressText}`,
       if (wasDisabled) {
         state.data.sessions[from] = match9.id;
         state.data.sessionContacts[match9.id] = from;
-        await state.save();
       }
+      const watchChanged = await refreshWatchBinding(from, match9.id);
+      if (wasDisabled || watchChanged) await state.save();
       await rememberThread(message.messageId, match9.id, from);
       return { sessionID: match9.id, reason: "use", note: `Using session ${match9.id} (${match9.title})` };
     }
@@ -140078,10 +140127,22 @@ ${text}`,
     probe.updatedAt = probe.replyAt;
     debug("selftest", "echo-reply", `id=${probe.id.slice(0, 8)} messageId=${probe.replyMessageId} queued=${Boolean(result3?.queued)}`);
   }
+  function waitForSession(sessionID) {
+    return new Promise((resolve5, reject) => {
+      if (controller.signal.aborted) {
+        reject(new Error("Bridge is stopping"));
+        return;
+      }
+      const onAbort = () => reject(new Error("Bridge is stopping"));
+      controller.signal.addEventListener("abort", onAbort, { once: true });
+      Promise.resolve().then(() => ctx.session.wait({ sessionID })).then(resolve5, reject).finally(() => controller.signal.removeEventListener("abort", onAbort));
+    });
+  }
   async function runSessionSelfTest(message) {
     const probe = activeSelfTest;
     const sessionID = probe.sessionID;
     if (!sessionID) throw new Error("No session for the session self-test");
+    assertNotStopping();
     probe.state = "session-running";
     probe.updatedAt = Date.now();
     const text = probe.text || String(message.text || "");
@@ -140101,8 +140162,8 @@ ${text}`,
         sendProgress: cfg.remote.progress !== false,
         startedAt: Date.now(),
         lastSentAt: Date.now(),
-        acceptDeltas: true,
-        awaitingDelivery: false,
+        acceptDeltas: !wasBusy,
+        awaitingDelivery: wasBusy,
         text: "",
         sentLength: 0,
         sentWorking: false,
@@ -140130,8 +140191,20 @@ ${text}`,
           }
         });
         active.userMessageID = promptResult?.id || promptId;
-        debug("selftest", "session-accepted", `id=${probe.id.slice(0, 8)} userMessageID=${active.userMessageID} delivery=${promptResult?.delivery || ""} queued=${wasBusy || promptResult?.delivery === "queue"}`);
-        await ctx.session.wait({ sessionID });
+        const acceptedDelivery = promptResult?.delivery || (wasBusy ? "queue" : "steer");
+        const queued = acceptedDelivery === "queue";
+        const waitsForDelivery = queued || wasBusy && acceptedDelivery === "steer";
+        if (waitsForDelivery) {
+          const delivered = deliveredInboxes.has(active.promptId) || deliveredInboxes.has(active.userMessageID);
+          active.acceptDeltas = delivered;
+          active.awaitingDelivery = !delivered;
+          if (!delivered) active.text = "";
+        } else {
+          active.acceptDeltas = true;
+          active.awaitingDelivery = false;
+        }
+        debug("selftest", "session-accepted", `id=${probe.id.slice(0, 8)} userMessageID=${active.userMessageID} delivery=${acceptedDelivery} queued=${queued}`);
+        await waitForSession(sessionID);
         debug("selftest", "session-wait-done", `id=${probe.id.slice(0, 8)} session=${sessionID}`);
         const messages = await ctx.session.context({ sessionID });
         const index3 = messages.findIndex((entry) => entry.id === active.userMessageID);
@@ -140274,14 +140347,23 @@ ${terminalText}`,
       activeSelfTest.inboundMessageId = message.messageId;
       activeSelfTest.updatedAt = activeSelfTest.inboundAt;
       debug("selftest", "probe-received", `id=${probeId.slice(0, 8)} mode=${activeSelfTest.mode} encrypted=${message.encrypted} signed=${message.signatureVerified} subject="${responsePreview(message.subject, 120)}" text="${responsePreview(message.text, 120)}"`);
-      try {
-        if (activeSelfTest.mode === "echo") await runEchoSelfTest(message);
-        else await runSessionSelfTest(message);
-      } catch (error3) {
-        activeSelfTest.state = "failed";
-        activeSelfTest.lastError = String(error3?.message || error3).slice(0, 500);
-        activeSelfTest.updatedAt = Date.now();
-        debug("selftest", "failed", `id=${probeId.slice(0, 8)} ${activeSelfTest.lastError}`);
+      const probe = activeSelfTest;
+      const fail10 = (error3) => {
+        if (!probe || probe !== activeSelfTest) return;
+        probe.state = "failed";
+        probe.lastError = String(error3?.message || error3).slice(0, 500);
+        probe.updatedAt = Date.now();
+        debug("selftest", "failed", `id=${probeId.slice(0, 8)} ${probe.lastError}`);
+      };
+      if (probe.mode === "echo") {
+        try {
+          await runEchoSelfTest(message);
+        } catch (error3) {
+          fail10(error3);
+        }
+      } else {
+        const task = runSessionSelfTest(message).catch((error3) => fail10(error3));
+        track2(task);
       }
       return true;
     }
@@ -141615,7 +141697,7 @@ var BridgeRpc = rpc_exports.define({
 });
 
 // src/index.js
-var PLUGIN_VERSION = "0.5.44";
+var PLUGIN_VERSION = "0.5.45";
 var STORAGE_KEY = "autocrypt.settings";
 var RUNTIME_KEY = Symbol.for("opencode-autocrypt-bridge.runtime");
 function explicitSecret(input, key5) {

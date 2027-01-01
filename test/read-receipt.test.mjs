@@ -207,6 +207,38 @@ async function encryptedMdnMail(contact, bot, originalMessageID) {
   ].join('\r\n'))
 }
 
+function spamWrap(innerRaw, {
+  from = 'Contact <contact@example.net>',
+  subject = '***SPAM*** Receipt Notification',
+  messageId = '<spam-wrapper@example.net>',
+} = {}) {
+  const inner = Buffer.isBuffer(innerRaw) ? innerRaw.toString('utf8') : String(innerRaw)
+  return Buffer.from([
+    `From: ${from}`,
+    'To: <bot@example.org>',
+    `Subject: ${subject}`,
+    `Date: ${new Date().toUTCString()}`,
+    `Message-ID: ${messageId}`,
+    'X-Spam-Flag: YES',
+    'MIME-Version: 1.0',
+    'Content-Type: multipart/mixed; boundary="spam-wrap"',
+    '',
+    '--spam-wrap',
+    'Content-Type: text/plain; charset=utf-8',
+    '',
+    'Spam scanner report.',
+    '',
+    '--spam-wrap',
+    'Content-Type: message/rfc822',
+    'Content-Disposition: attachment',
+    '',
+    inner.replace(/\r?\n/g, '\r\n').trimEnd(),
+    '',
+    '--spam-wrap--',
+    '',
+  ].join('\r\n'))
+}
+
 async function decryptedSent(sent, index, bot) {
   const armored = extractArmored(sent[index].raw)
   assert.ok(armored, 'sent mail is PGP/MIME encrypted')
@@ -428,6 +460,72 @@ test('an encrypted Delta Chat MDN is recognized without generating another mail'
   assert.equal(h.sent.length, before)
   const state = h.values.get('autocrypt.state')
   assert.ok(state.sent[outboundID.replace(/^<|>$/g, '')].receiptAt)
+})
+
+test('a spam-wrapped encrypted Delta Chat MDN confirms the matching outbound message', async () => {
+  const bot = await keyPair('bot@example.org')
+  const contact = await keyPair('contact@example.net')
+  const h = harness(contact.fingerprint)
+  const bridge = await createBridge(h.ctx, h.cfg, {
+    identity: bot, sender: h.sender, log: () => {},
+  })
+
+  await bridge.process(contactMail(contact))
+  const outboundID = parseRawHeaders(h.sent[0].raw).get('message-id')
+  const before = h.sent.length
+  const wrapped = spamWrap(await encryptedMdnMail(contact, bot, outboundID))
+  assert.equal(await bridge.process(wrapped), true)
+  assert.equal(h.sent.length, before)
+  const state = h.values.get('autocrypt.state')
+  assert.ok(state.sent[outboundID.replace(/^<|>$/g, '')].receiptAt)
+  assert.ok((await bridge.getStatus()).lastReceiptAt > 0)
+})
+
+test('spam wrappers only unwrap a fully validated message from the pinned contact', async () => {
+  const bot = await keyPair('bot@example.org')
+  const contact = await keyPair('contact@example.net')
+  const attacker = await keyPair('attacker@example.org')
+  const h = harness(contact.fingerprint)
+  const bridge = await createBridge(h.ctx, h.cfg, {
+    identity: bot, sender: h.sender, log: () => {},
+  })
+
+  await bridge.process(contactMail(contact))
+  const outboundID = parseRawHeaders(h.sent[0].raw).get('message-id')
+  const sentKey = outboundID.replace(/^<|>$/g, '')
+  const before = h.sent.length
+
+  // A wrapper from any non-pinned sender is rejected before unwrapping.
+  await bridge.process(spamWrap(await encryptedMdnMail(contact, bot, outboundID), {
+    from: 'Attacker <attacker@example.org>',
+    messageId: '<spam-attacker@example.org>',
+  }))
+  let state = h.values.get('autocrypt.state')
+  assert.ok(!state.sent[sentKey].receiptAt)
+  assert.equal(h.sent.length, before)
+
+  // A wrapper from the pinned contact whose inner message claims the pinned
+  // Autocrypt key but is signed by another key fails signature verification.
+  const receipt = buildReadReceiptMime({ originalMessageID: outboundID })
+  const armored = await encryptMime(receipt.entity, attacker, [bot.publicB64])
+  const pgp = buildPgpMime(armored)
+  const forged = Buffer.from([
+    'From: Contact <contact@example.net>',
+    'To: <bot@example.org>',
+    'Subject: Receipt Notification',
+    `Date: ${new Date().toUTCString()}`,
+    'Message-ID: <forged-mdn@example.net>',
+    `Autocrypt: ${autocryptHeader('contact@example.net', contact.publicB64, true)}`,
+    'Chat-Version: 1.0',
+    'Auto-Submitted: auto-replied',
+    `Content-Type: ${pgp.contentType}`,
+    '',
+    pgp.body.toString('utf8'),
+  ].join('\r\n'))
+  await bridge.process(spamWrap(forged, { messageId: '<spam-forged@example.net>' }))
+  state = h.values.get('autocrypt.state')
+  assert.ok(!state.sent[sentKey].receiptAt)
+  assert.equal(h.sent.length, before)
 })
 
 test('a Delta Chat receipt request header is honored regardless of its value', async () => {

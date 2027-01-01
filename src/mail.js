@@ -18,6 +18,9 @@ export const ALLOWED_ATTACHMENT_TYPES = new Set([
 /** Bound the number of files one authenticated message can create on disk. */
 export const MAX_INBOUND_ATTACHMENTS = 20
 
+/** Spam filters may wrap a message in message/rfc822; bound unwrap recursion. */
+const MAX_RFC822_WRAPPER_DEPTH = 3
+
 export function sleep(ms, signal) {
   return new Promise((resolve) => {
     if (signal.aborted) return resolve()
@@ -33,6 +36,33 @@ export function fromAddress(raw) {
   if (!value) return undefined
   const match = /<([^<>\s@]+@[^<>\s>]+)>/.exec(value) || /([^\s<>,;@]+@[^\s<>,;]+)/.exec(value)
   return match ? match[1].toLowerCase() : undefined
+}
+
+/**
+ * Spam scanners sometimes wrap the original message in a multipart/mixed
+ * container with a single message/rfc822 attachment. Return that nested raw
+ * message for re-validation, or null when the shape is anything else.
+ */
+async function unwrapSingleRfc822(raw) {
+  const headers = parseRawHeaders(raw)
+  const contentType = String(headers.get('content-type') || '').toLowerCase()
+  if (!/^multipart\/mixed(?:\s*;|$)/.test(contentType)) return null
+  let parsed
+  try {
+    parsed = await simpleParser(raw, { skipHtmlToText: true, skipTextToHtml: true })
+  } catch {
+    return null
+  }
+  const attachments = parsed.attachments || []
+  if (attachments.length !== 1) return null
+  const attachment = attachments[0]
+  const partType = String(attachment.contentType || '').split(';')[0].trim().toLowerCase()
+  if (partType !== 'message/rfc822') return null
+  const content = attachment.content
+  const inner = Buffer.isBuffer(content)
+    ? content
+    : (content instanceof Uint8Array ? Buffer.from(content) : null)
+  return inner?.length ? inner : null
 }
 
 /** Flatten IDs and display names that came from RFC 2047-decoded headers. */
@@ -496,6 +526,24 @@ export async function parseIncoming(raw, cfg, identity, log, pinned = cfg.pinned
   }
 
   const outerAutocrypt = parseAutocryptHeaders(headerValues(raw, 'autocrypt'), sender)
+  // Spam filters may wrap a real signed/encrypted message in an unencrypted
+  // multipart/mixed envelope with no outer Autocrypt header. Unwrap only a
+  // single message/rfc822 from the pinned contact, then re-run every gate on
+  // the inner message. Nothing from the wrapper is trusted or persisted.
+  if (!encrypted && pinned.contact && sender === pinned.contact && !outerAutocrypt) {
+    const wrapped = await unwrapSingleRfc822(raw)
+    if (wrapped) {
+      const depth = Number(options.wrapDepth) || 0
+      if (depth >= MAX_RFC822_WRAPPER_DEPTH) {
+        throw new Error('message/rfc822 wrapper nesting is too deep')
+      }
+      log(`Unwrapping nested message/rfc822 from ${sender}`)
+      return parseIncoming(wrapped, cfg, identity, log, pinned, knownKeyB64, {
+        ...options,
+        wrapDepth: depth + 1,
+      })
+    }
+  }
   let entity = raw
   let signatureVerified = false
   let verificationKeyB64 = pinned.keyB64 || ''

@@ -25,7 +25,7 @@ const BOT = await keyPair('bot@example.org')
 const CONTACT = await keyPair('contact@example.net')
 const CONTACT_FPR = await keyFingerprint(CONTACT.publicB64)
 
-function harness() {
+function harness({ state = {} } = {}) {
   const cfg = loadConfig({
     address: 'bot@example.org',
     displayName: 'Bridge',
@@ -73,6 +73,7 @@ function harness() {
     outbox: [],
     aliases: { 'session-74': 74, 'session-79': 79 },
     nextAlias: 80,
+    ...state,
   })
   const prompts = []
   const lastPrompt = new Map()
@@ -207,4 +208,52 @@ test('!watch remaps its confirmation thread to the watched session before replie
   assert.match(routes[0].detail, /session=session-79/)
   assert.match(routes[1].detail, /session=session-74/)
   assert.match(routes[1].detail, /reason=thread/)
+})
+
+test('switching sessions refreshes an existing watch to the active session', async () => {
+  const h = harness({
+    state: {
+      watches: {
+        'contact@example.net': {
+          sessionID: 'session-74',
+          inReplyTo: '<old-watch@example.net>',
+          subject: 'Old watch thread',
+          at: 1,
+        },
+      },
+    },
+  })
+  const bridge = await createBridge(h.ctx, h.cfg, {
+    identity: BOT,
+    sender: h.sender,
+    log: () => {},
+  })
+
+  await bridge.bindSession('session-79')
+  let watch = h.values.get('autocrypt.state').watches['contact@example.net']
+  assert.equal(watch.sessionID, 'session-79')
+  assert.equal(watch.inReplyTo, undefined)
+  assert.equal(watch.subject, undefined)
+
+  assert.equal(await bridge.process(contactMail({
+    messageId: '<use-74@example.net>',
+    text: '!use #74',
+  })), true)
+  watch = h.values.get('autocrypt.state').watches['contact@example.net']
+  assert.equal(watch.sessionID, 'session-74')
+  assert.equal(watch.inReplyTo, undefined)
+  assert.equal(watch.subject, undefined)
+
+  h.ctx.session.create = async () => ({
+    id: 'session-80',
+    title: 'New project',
+    projectID: 'project-1',
+    location: { directory: '/work/cveditor' },
+    time: { created: 30, updated: 40 },
+  })
+  await bridge.createAndBindSession('New project', '/work/cveditor')
+  watch = h.values.get('autocrypt.state').watches['contact@example.net']
+  assert.equal(watch.sessionID, 'session-80')
+  assert.equal(watch.inReplyTo, undefined)
+  assert.equal(watch.subject, undefined)
 })
