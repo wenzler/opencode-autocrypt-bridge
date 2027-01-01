@@ -1412,7 +1412,7 @@ export async function createBridge(ctx, cfg, options = {}) {
     else progress.delete(active.sessionID)
   }
 
-  /** Periodic working status covers long tool calls and reasoning-only steps. */
+  /** Flush buffered answer text after a throttle window; never mail activity-only status. */
   function startProgressTimer(active) {
     if (active.sendProgress === false) return
     const interval = progressInterval()
@@ -1421,8 +1421,7 @@ export async function createBridge(ctx, cfg, options = {}) {
       if (retired || controller.signal.aborted) return
       if (progressSink(active.sessionID) !== active) return
       if (active.sendProgress === false || active.sending || active.acceptDeltas === false) return
-      if (!active.activity) active.activity = 'Still working…'
-      void maybeSendProgress(active, { activityOnly: true }).catch((error) => {
+      void maybeSendProgress(active).catch((error) => {
         debug('progress', 'failed', `session=${active.sessionID} error=${error?.message || error}`)
       })
     }, Math.max(1000, Math.min(interval, 60_000)))
@@ -1476,16 +1475,20 @@ export async function createBridge(ctx, cfg, options = {}) {
       debug('event', 'activity', `type=${event.type} session=${sessionID} label=${label}`)
     }
     active.activity = label
-    // Reasoning deltas can be very frequent; only the interval timer or a
-    // label transition needs to consider a mail.
+    // Tool, step and reasoning events are tracked for diagnostics only. They
+    // never produce a progress mail by themselves; activity events may only
+    // flush answer text that is already buffered.
     if (!changed) return
     await maybeSendProgress(active)
   }
 
-  /** Send throttled answer text or a short activity status for the active run. */
-  async function maybeSendProgress(active, { activityOnly = false } = {}) {
+  /** Send throttled assistant answer text; silent activity never mails. */
+  async function maybeSendProgress(active) {
     if (!active || active.sendProgress === false || active.acceptDeltas === false || active.sending) return
     if (progressSink(active.sessionID) !== active) return
+    const cut = active.text.length
+    const chunk = active.text.slice(active.sentLength, cut).trim()
+    if (!chunk) return
     const interval = progressInterval()
     const now = Date.now()
     const elapsed = now - active.lastSentAt
@@ -1493,26 +1496,13 @@ export async function createBridge(ctx, cfg, options = {}) {
       debug('progress', 'throttled', `session=${active.sessionID} elapsedMs=${elapsed} intervalMs=${interval}`)
       return
     }
-    const cut = active.text.length
-    const chunk = active.text.slice(active.sentLength, cut).trim()
-    let progressText = ''
-    let sentText = false
-    if (chunk) {
-      progressText = chunk
-      sentText = true
-    } else if (active.activity) {
-      progressText = active.activity
-    } else if (activityOnly) {
-      progressText = 'Still working…'
-    }
-    if (!progressText) return
     active.sending = true
     try {
       debug(
         'progress',
         'sending',
-        `session=${active.sessionID} kind=${sentText ? 'text' : 'activity'} chars=${progressText.length} `
-          + `total=${cut} preview="${responsePreview(progressText, 120)}"`,
+        `session=${active.sessionID} kind=text chars=${chunk.length} `
+          + `total=${cut} preview="${responsePreview(chunk, 120)}"`,
       )
       const progressHeaders = ['X-OpenCode-Notice: progress']
       if (active.debugSelfTest) progressHeaders.push(`X-OpenCode-Debug-Progress: ${active.debugSelfTest}`)
@@ -1522,18 +1512,18 @@ export async function createBridge(ctx, cfg, options = {}) {
         inReplyTo: active.inReplyTo,
         subject: active.subject,
         headers: progressHeaders,
-        text: `[Working on ${active.sessionID}…]\n\n${progressText}`,
+        text: `[Working on ${active.sessionID}…]\n\n${chunk}`,
         allowSelf: Boolean(active.allowSelf),
         peerKey: active.allowSelf ? active.peerKey : '',
       })
-      if (sentText) active.sentLength = cut
+      active.sentLength = cut
       active.activity = ''
       active.lastSentAt = Date.now()
       active.sentWorking = true
       debug(
         'progress',
         'sent',
-        `session=${active.sessionID} kind=${sentText ? 'text' : 'activity'} chars=${progressText.length} `
+        `session=${active.sessionID} kind=text chars=${chunk.length} `
           + `sentTotal=${active.sentLength}`,
       )
     } catch (error) {

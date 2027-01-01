@@ -509,7 +509,7 @@ test('stopping mid-run retires the old bridge before it can mail a stale answer'
   assert.equal((await bridge.getStatus()).running, false)
 })
 
-test('tool and reasoning activity mails progress without leaking reasoning text', async () => {
+test('tool and reasoning activity never mails progress without assistant text', async () => {
   const bot = await keyPair('bot@example.org')
   const contact = await keyPair('contact@example.net')
   const root = await mkdtemp(path.join(os.tmpdir(), 'opencode-ac-activity-'))
@@ -525,31 +525,49 @@ test('tool and reasoning activity mails progress without leaking reasoning text'
     { id: 'assistant-1', type: 'assistant', content: [{ type: 'text', text: 'Final answer' }] },
   ])
 
+  for (const event of [
+    { type: 'session.execution.started', data: { sessionID: h.session.id } },
+    { type: 'session.step.started', data: { sessionID: h.session.id } },
+    { type: 'session.tool.called', data: { sessionID: h.session.id, name: 'read_file' } },
+    { type: 'session.tool.success', data: { sessionID: h.session.id } },
+    { type: 'session.step.ended', data: { sessionID: h.session.id } },
+    {
+      type: 'session.reasoning.delta',
+      data: { sessionID: h.session.id, delta: 'PRIVATE_REASONING_TEXT' },
+    },
+  ]) {
+    await bridge.processEvent(event)
+  }
+  assert.equal(h.sent.length, 0, 'silent activity must not create progress mail')
+
   await bridge.processEvent({
-    type: 'session.tool.called',
-    data: { sessionID: h.session.id, name: 'read_file' },
+    type: 'session.text.delta',
+    data: {
+      sessionID: h.session.id,
+      assistantMessageID: 'assistant-1',
+      delta: 'Visible answer text',
+    },
   })
-  assert.equal(h.sent.length, 1)
-  assert.match(await decryptedText(h.sent, 0, bot), /Running tool read_file…/)
+  assert.equal(h.sent.length, 1, 'real assistant text produces one progress mail')
   assert.equal((await allInnerHeaders(h.sent, bot))[0].get('x-opencode-notice'), 'progress')
+  const progressText = await decryptedText(h.sent, 0, bot)
+  assert.match(progressText, /Visible answer text/)
+  assert.doesNotMatch(progressText, /Running|Thinking|PRIVATE_REASONING_TEXT/)
 
   await bridge.processEvent({
     type: 'session.reasoning.delta',
-    data: { sessionID: h.session.id, delta: 'PRIVATE_REASONING_TEXT' },
+    data: { sessionID: h.session.id, delta: 'MORE_PRIVATE_REASONING' },
   })
-  assert.equal(h.sent.length, 2)
-  assert.match(await decryptedText(h.sent, 1, bot), /Thinking…/)
-  const progressTexts = await Promise.all(h.sent.map((_, index) => decryptedText(h.sent, index, bot)))
-  assert.ok(progressTexts.every((text) => !text.includes('PRIVATE_REASONING_TEXT')))
+  assert.equal(h.sent.length, 1, 'later silent activity still sends nothing')
 
   h.release()
   await pending
   const texts = await Promise.all(h.sent.map((_, index) => decryptedText(h.sent, index, bot)))
   assert.match(texts.at(-1), /Final answer/)
-  assert.ok(!texts.at(-1).includes('PRIVATE_REASONING_TEXT'))
+  assert.doesNotMatch(texts.at(-1), /PRIVATE_REASONING_TEXT|MORE_PRIVATE_REASONING/)
 })
 
-test('the progressive timer sends a working status during a long silent run', async () => {
+test('the progressive timer only flushes buffered text and never mails a working status', async () => {
   const bot = await keyPair('bot@example.org')
   const contact = await keyPair('contact@example.net')
   const root = await mkdtemp(path.join(os.tmpdir(), 'opencode-ac-timer-'))
@@ -563,15 +581,38 @@ test('the progressive timer sends a working status during a long silent run', as
   await waitFor(h.waitCalled)
   h.setMessages([
     { id: 'user-message', type: 'user', content: [{ type: 'text', text: 'build' }] },
-    { id: 'assistant-1', type: 'assistant', content: [{ type: 'text', text: 'Timed final' }] },
+    { id: 'assistant-1', type: 'assistant', content: [{ type: 'text', text: 'First text more final' }] },
   ])
 
   await new Promise((resolve) => setTimeout(resolve, 1250))
-  assert.ok(h.sent.length >= 1, 'timer sent a progress mail')
-  assert.match(await decryptedText(h.sent, 0, bot), /Still working…/)
+  assert.equal(h.sent.length, 0, 'silent run sends no activity or working status')
+
+  await bridge.processEvent({
+    type: 'session.text.delta',
+    data: { sessionID: h.session.id, assistantMessageID: 'assistant-1', delta: 'First text' },
+  })
+  assert.equal(h.sent.length, 1)
+  assert.match(await decryptedText(h.sent, 0, bot), /First text/)
   assert.equal((await allInnerHeaders(h.sent, bot))[0].get('x-opencode-notice'), 'progress')
+
+  // The second delta is inside the throttle window; the timer flushes it once.
+  await bridge.processEvent({
+    type: 'session.text.delta',
+    data: { sessionID: h.session.id, assistantMessageID: 'assistant-1', delta: ' more' },
+  })
+  assert.equal(h.sent.length, 1, 'throttled text waits for the timer')
+  await new Promise((resolve) => setTimeout(resolve, 2100))
+  assert.equal(h.sent.length, 2, 'timer flushed buffered assistant text')
+  const timerText = await decryptedText(h.sent, 1, bot)
+  assert.match(timerText, /more/)
+  assert.doesNotMatch(timerText, /Still working/)
+
+  await new Promise((resolve) => setTimeout(resolve, 1250))
+  assert.equal(h.sent.length, 2, 'silent interval after the flush sends nothing')
 
   h.release()
   await pending
-  assert.match(await decryptedText(h.sent, h.sent.length - 1, bot), /Timed final/)
+  const finalText = await decryptedText(h.sent, h.sent.length - 1, bot)
+  assert.match(finalText, /final/)
+  assert.doesNotMatch(finalText, /Still working/)
 })

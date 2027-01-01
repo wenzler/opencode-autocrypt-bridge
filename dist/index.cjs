@@ -138575,8 +138575,7 @@ async function createBridge(ctx, cfg, options2 = {}) {
       if (retired || controller.signal.aborted) return;
       if (progressSink(active.sessionID) !== active) return;
       if (active.sendProgress === false || active.sending || active.acceptDeltas === false) return;
-      if (!active.activity) active.activity = "Still working\u2026";
-      void maybeSendProgress(active, { activityOnly: true }).catch((error3) => {
+      void maybeSendProgress(active).catch((error3) => {
         debug("progress", "failed", `session=${active.sessionID} error=${error3?.message || error3}`);
       });
     }, Math.max(1e3, Math.min(interval, 6e4)));
@@ -138637,9 +138636,12 @@ async function createBridge(ctx, cfg, options2 = {}) {
     if (!changed) return;
     await maybeSendProgress(active);
   }
-  async function maybeSendProgress(active, { activityOnly = false } = {}) {
+  async function maybeSendProgress(active) {
     if (!active || active.sendProgress === false || active.acceptDeltas === false || active.sending) return;
     if (progressSink(active.sessionID) !== active) return;
+    const cut = active.text.length;
+    const chunk = active.text.slice(active.sentLength, cut).trim();
+    if (!chunk) return;
     const interval = progressInterval();
     const now3 = Date.now();
     const elapsed = now3 - active.lastSentAt;
@@ -138647,25 +138649,12 @@ async function createBridge(ctx, cfg, options2 = {}) {
       debug("progress", "throttled", `session=${active.sessionID} elapsedMs=${elapsed} intervalMs=${interval}`);
       return;
     }
-    const cut = active.text.length;
-    const chunk = active.text.slice(active.sentLength, cut).trim();
-    let progressText = "";
-    let sentText = false;
-    if (chunk) {
-      progressText = chunk;
-      sentText = true;
-    } else if (active.activity) {
-      progressText = active.activity;
-    } else if (activityOnly) {
-      progressText = "Still working\u2026";
-    }
-    if (!progressText) return;
     active.sending = true;
     try {
       debug(
         "progress",
         "sending",
-        `session=${active.sessionID} kind=${sentText ? "text" : "activity"} chars=${progressText.length} total=${cut} preview="${responsePreview(progressText, 120)}"`
+        `session=${active.sessionID} kind=text chars=${chunk.length} total=${cut} preview="${responsePreview(chunk, 120)}"`
       );
       const progressHeaders = ["X-OpenCode-Notice: progress"];
       if (active.debugSelfTest) progressHeaders.push(`X-OpenCode-Debug-Progress: ${active.debugSelfTest}`);
@@ -138677,18 +138666,18 @@ async function createBridge(ctx, cfg, options2 = {}) {
         headers: progressHeaders,
         text: `[Working on ${active.sessionID}\u2026]
 
-${progressText}`,
+${chunk}`,
         allowSelf: Boolean(active.allowSelf),
         peerKey: active.allowSelf ? active.peerKey : ""
       });
-      if (sentText) active.sentLength = cut;
+      active.sentLength = cut;
       active.activity = "";
       active.lastSentAt = Date.now();
       active.sentWorking = true;
       debug(
         "progress",
         "sent",
-        `session=${active.sessionID} kind=${sentText ? "text" : "activity"} chars=${progressText.length} sentTotal=${active.sentLength}`
+        `session=${active.sessionID} kind=text chars=${chunk.length} sentTotal=${active.sentLength}`
       );
     } catch (error3) {
       debug("progress", "failed", `session=${active.sessionID} error=${error3?.message || error3}`);
@@ -141697,7 +141686,7 @@ var BridgeRpc = rpc_exports.define({
 });
 
 // src/index.js
-var PLUGIN_VERSION = "0.5.45";
+var PLUGIN_VERSION = "0.5.46";
 var STORAGE_KEY = "autocrypt.settings";
 var RUNTIME_KEY = Symbol.for("opencode-autocrypt-bridge.runtime");
 function explicitSecret(input, key5) {
